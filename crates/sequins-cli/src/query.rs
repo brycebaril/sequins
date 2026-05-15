@@ -2,59 +2,64 @@
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use sequins_client::RemoteClient;
 use sequins_query::flight::{decode_metadata, SeqlMetadata};
 use sequins_query::frame::{ipc_to_batch, SchemaFrame, WarningFrame};
 use sequins_query::QueryApi;
-use sequins_storage::config::ColdTierConfig;
-use sequins_storage::{DataFusionBackend, Storage, StorageConfig};
-use std::sync::Arc;
 
+use crate::query_adapter::{resolve_query_target, QueryTarget};
 use crate::OutputFormat;
 
 pub async fn execute(query_str: String, target: String, format: OutputFormat) -> Result<()> {
-    let is_remote = target.starts_with("http://") || target.starts_with("https://");
-
-    let mut stream = if is_remote {
-        let client = RemoteClient::new(&target)
-            .map_err(|e| anyhow::anyhow!("Failed to connect to {}: {}", target, e))?;
-        client
-            .query(&query_str)
-            .await
-            .context("Failed to execute remote query")?
-    } else {
-        let config = StorageConfig {
-            cold_tier: ColdTierConfig {
-                uri: target.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let storage = Arc::new(
-            Storage::new(config)
-                .await
-                .context("Failed to open database")?,
-        );
-        let backend = DataFusionBackend::new(storage);
-        backend
-            .query(&query_str)
-            .await
-            .context("Failed to execute local query")?
-    };
-
     match format {
-        OutputFormat::Table => print_stream_as_table(&mut stream).await,
+        OutputFormat::Table => {
+            let mut stream = open_query_stream(&query_str, &target).await?;
+            print_stream_as_table(&mut stream).await
+        }
         OutputFormat::Json => {
-            let rows = collect_data_rows(&mut stream).await?;
-            println!("{}", serde_json::to_string_pretty(&rows)?);
+            let snapshot =
+                crate::query_adapter::execute_snapshot_query(&query_str, &target).await?;
+            println!("{}", serde_json::to_string_pretty(&snapshot.primary.rows)?);
             Ok(())
         }
         OutputFormat::Jsonl => {
-            let rows = collect_data_rows(&mut stream).await?;
-            for row in &rows {
+            let snapshot =
+                crate::query_adapter::execute_snapshot_query(&query_str, &target).await?;
+            for row in &snapshot.primary.rows {
                 println!("{}", serde_json::to_string(row)?);
             }
             Ok(())
+        }
+    }
+}
+
+async fn open_query_stream(query_str: &str, target: &str) -> Result<sequins_query::SeqlStream> {
+    match resolve_query_target(target)? {
+        QueryTarget::Remote { endpoint } => {
+            let client = sequins_client::RemoteClient::new(&endpoint)
+                .map_err(|e| anyhow::anyhow!("Failed to connect to {}: {}", endpoint, e))?;
+            client
+                .query(query_str)
+                .await
+                .with_context(|| format!("Failed to execute remote query against {}", endpoint))
+        }
+        QueryTarget::Local { uri, display } => {
+            let config = sequins_storage::StorageConfig {
+                cold_tier: sequins_storage::config::ColdTierConfig {
+                    uri,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let storage = std::sync::Arc::new(
+                sequins_storage::Storage::new(config)
+                    .await
+                    .with_context(|| format!("Failed to open database at {}", display))?,
+            );
+            let backend = sequins_storage::DataFusionBackend::new(storage);
+            backend
+                .query(query_str)
+                .await
+                .with_context(|| format!("Failed to execute local query against {}", display))
         }
     }
 }
@@ -87,38 +92,15 @@ async fn print_stream_as_table(stream: &mut sequins_query::SeqlStream) -> Result
                 print_warning(&warning_from_parts(code, message));
             }
             SeqlMetadata::Complete { .. } => {
-                println!("\n✓ Query complete");
+                println!("\nQuery complete");
             }
             SeqlMetadata::Heartbeat { .. } => {}
             _ => {
-                println!("\n⚠ Delta frames not yet supported in table output");
+                println!("\nDelta frames are not yet supported in table output");
             }
         }
     }
     Ok(())
-}
-
-/// For JSON output — collect all data rows as serde_json::Value objects.
-async fn collect_data_rows(
-    stream: &mut sequins_query::SeqlStream,
-) -> Result<Vec<serde_json::Value>> {
-    let mut rows = Vec::new();
-    while let Some(result) = stream.next().await {
-        let fd = result.context("Query stream error")?;
-        let Some(metadata) = decode_metadata(&fd.app_metadata) else {
-            continue;
-        };
-        if matches!(metadata, SeqlMetadata::Data { .. }) {
-            if let Ok(batch) = ipc_to_batch(&fd.data_body) {
-                rows.extend(
-                    sequins_query::reducer::batch_to_rows(&batch)
-                        .into_iter()
-                        .map(serde_json::Value::Array),
-                );
-            }
-        }
-    }
-    Ok(rows)
 }
 
 fn warning_from_parts(code: u32, message: String) -> WarningFrame {
@@ -184,7 +166,7 @@ fn print_batch(batch: &arrow::record_batch::RecordBatch) -> Result<()> {
 }
 
 fn print_warning(warning: &WarningFrame) {
-    eprintln!("\n⚠️  Warning: {}", warning.message);
+    eprintln!("\nWarning: {}", warning.message);
 }
 
 #[cfg(test)]
@@ -222,10 +204,7 @@ mod tests {
         let schema = Arc::new(Schema::empty());
         let batch = RecordBatch::new_empty(schema);
         let result = print_batch(&batch);
-        assert!(
-            result.is_ok(),
-            "Expected print_batch to succeed with empty batch"
-        );
+        assert!(result.is_ok());
     }
 
     #[test]
@@ -258,7 +237,6 @@ mod tests {
             ],
             initial_watermark_ns: 1_700_000_000_000_000_000,
         };
-        // Just verify it doesn't panic
         print_schema(&schema);
     }
 
@@ -268,14 +246,12 @@ mod tests {
             code: WarningCode::ResultTruncated,
             message: "Test warning message".to_string(),
         };
-        // Just verify it doesn't panic
         print_warning(&warning);
     }
 
     #[test]
     fn test_flight_data_schema_dispatches() {
         use sequins_query::flight::schema_flight_data;
-        use sequins_query::schema::ResponseShape;
         let schema_ref = arrow::datatypes::SchemaRef::new(arrow::datatypes::Schema::empty());
         let fd = schema_flight_data(None, schema_ref, ResponseShape::Table, vec![], 0);
         let metadata = decode_metadata(&fd.app_metadata);

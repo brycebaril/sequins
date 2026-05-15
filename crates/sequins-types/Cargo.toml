@@ -25,7 +25,6 @@ opentelemetry-proto = { workspace = true }
 # Profile parsing
 prost       = { workspace = true }
 prost-types = { workspace = true }
-pprof       = { workspace = true }
 
 # Data utilities
 chrono = { workspace = true }
@@ -53,3 +52,6 @@ once_cell   = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 tokio    = { version = "1", features = ["test-util"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+pprof = { workspace = true }

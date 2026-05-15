@@ -17,6 +17,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::query_adapter::{resolve_query_target, QueryTarget};
 use crate::{IngestFormat, SignalType};
 
 pub async fn execute(
@@ -25,14 +26,14 @@ pub async fn execute(
     format: Option<IngestFormat>,
     target: String,
 ) -> Result<()> {
-    // Determine if target is a local path or remote URL
-    let is_remote = target.starts_with("http://") || target.starts_with("https://");
-
-    if is_remote {
-        anyhow::bail!(
-            "Remote OTLP ingestion not yet implemented - need to send HTTP POST to OTLP endpoint"
-        );
-    }
+    let local_uri = match resolve_query_target(&target)? {
+        QueryTarget::Remote { .. } => {
+            anyhow::bail!(
+                "Remote OTLP ingestion not yet implemented - need to send HTTP POST to OTLP endpoint"
+            );
+        }
+        QueryTarget::Local { uri, .. } => uri,
+    };
 
     // Read file contents
     let bytes =
@@ -61,7 +62,7 @@ pub async fn execute(
     // Local ingestion
     let mut config = StorageConfig {
         cold_tier: ColdTierConfig {
-            uri: target.clone(),
+            uri: local_uri,
             ..Default::default()
         },
         ..Default::default()

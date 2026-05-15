@@ -9,8 +9,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{error, info};
 
+mod agent;
 mod ingest;
 mod query;
+mod query_adapter;
 
 #[derive(Parser, Debug)]
 #[command(name = "sequins")]
@@ -44,6 +46,109 @@ enum Command {
         /// OTLP HTTP bind address
         #[arg(long, default_value = "0.0.0.0:4318")]
         otlp_http_addr: String,
+    },
+
+    /// List discovered services as stable JSON for local tooling
+    Services {
+        /// Database path (local) or query endpoint URL (remote)
+        #[arg(short, long)]
+        target: String,
+
+        /// Sliding window used for discovery
+        #[arg(long, default_value = "24h")]
+        window: String,
+    },
+
+    /// Summarize recent traces as stable JSON for local tooling
+    Traces {
+        /// Database path (local) or query endpoint URL (remote)
+        #[arg(short, long)]
+        target: String,
+
+        /// Sliding window to inspect
+        #[arg(long, default_value = "15m")]
+        window: String,
+
+        /// Optional service name filter
+        #[arg(long)]
+        service: Option<String>,
+
+        /// Maximum number of rows to inspect
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+
+    /// Summarize recent logs as stable JSON for local tooling
+    Logs {
+        /// Database path (local) or query endpoint URL (remote)
+        #[arg(short, long)]
+        target: String,
+
+        /// Sliding window to inspect
+        #[arg(long, default_value = "15m")]
+        window: String,
+
+        /// Optional service name filter
+        #[arg(long)]
+        service: Option<String>,
+
+        /// Maximum number of rows to inspect
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+
+    /// Summarize recent metrics as stable JSON for local tooling
+    Metrics {
+        /// Database path (local) or query endpoint URL (remote)
+        #[arg(short, long)]
+        target: String,
+
+        /// Sliding window to inspect
+        #[arg(long, default_value = "15m")]
+        window: String,
+
+        /// Optional service name filter
+        #[arg(long)]
+        service: Option<String>,
+
+        /// Maximum number of metric descriptors to inspect
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+
+        /// Time bucket used when summarizing metric datapoints
+        #[arg(long, default_value = "30s")]
+        bin: String,
+    },
+
+    /// Return a compact multi-signal snapshot as stable JSON for local tooling
+    Overview {
+        /// Database path (local) or query endpoint URL (remote)
+        #[arg(short, long)]
+        target: String,
+
+        /// Sliding window to inspect
+        #[arg(long, default_value = "15m")]
+        window: String,
+
+        /// Optional service name filter
+        #[arg(long)]
+        service: Option<String>,
+
+        /// Maximum number of trace rows to inspect
+        #[arg(long, default_value_t = 50)]
+        trace_limit: usize,
+
+        /// Maximum number of log rows to inspect
+        #[arg(long, default_value_t = 50)]
+        log_limit: usize,
+
+        /// Maximum number of metric descriptors to inspect
+        #[arg(long, default_value_t = 50)]
+        metric_limit: usize,
+
+        /// Time bucket used when summarizing metric datapoints
+        #[arg(long, default_value = "30s")]
+        bin: String,
     },
 
     /// Execute a SeQL query
@@ -206,6 +311,78 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
+        Command::Services { target, window } => {
+            agent::execute_services(agent::ServicesArgs { target, window }).await
+        }
+
+        Command::Traces {
+            target,
+            window,
+            service,
+            limit,
+        } => {
+            agent::execute_traces(agent::TracesArgs {
+                target,
+                window,
+                service,
+                limit,
+            })
+            .await
+        }
+
+        Command::Logs {
+            target,
+            window,
+            service,
+            limit,
+        } => {
+            agent::execute_logs(agent::LogsArgs {
+                target,
+                window,
+                service,
+                limit,
+            })
+            .await
+        }
+
+        Command::Metrics {
+            target,
+            window,
+            service,
+            limit,
+            bin,
+        } => {
+            agent::execute_metrics(agent::MetricsArgs {
+                target,
+                window,
+                service,
+                limit,
+                bin,
+            })
+            .await
+        }
+
+        Command::Overview {
+            target,
+            window,
+            service,
+            trace_limit,
+            log_limit,
+            metric_limit,
+            bin,
+        } => {
+            agent::execute_overview(agent::OverviewArgs {
+                target,
+                window,
+                service,
+                trace_limit,
+                log_limit,
+                metric_limit,
+                bin,
+            })
+            .await
+        }
+
         Command::Query {
             query: query_str,
             target,
@@ -311,6 +488,64 @@ mod tests {
                 assert!(matches!(format, OutputFormat::Json));
             }
             _ => panic!("Expected Query command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_services_command() {
+        let args = vec![
+            "sequins",
+            "services",
+            "--target",
+            "C:\\tmp\\sequins",
+            "--window",
+            "6h",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(
+            cli.is_ok(),
+            "Expected services command to parse successfully"
+        );
+
+        match cli.unwrap().command {
+            Command::Services { target, window } => {
+                assert_eq!(target, "C:\\tmp\\sequins");
+                assert_eq!(window, "6h");
+            }
+            _ => panic!("Expected Services command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_overview_command() {
+        let args = vec![
+            "sequins",
+            "overview",
+            "--target",
+            "http://localhost:4319",
+            "--service",
+            "api",
+            "--trace-limit",
+            "10",
+        ];
+        let cli = Cli::try_parse_from(args);
+        assert!(
+            cli.is_ok(),
+            "Expected overview command to parse successfully"
+        );
+
+        match cli.unwrap().command {
+            Command::Overview {
+                target,
+                service,
+                trace_limit,
+                ..
+            } => {
+                assert_eq!(target, "http://localhost:4319");
+                assert_eq!(service, Some("api".to_string()));
+                assert_eq!(trace_limit, 10);
+            }
+            _ => panic!("Expected Overview command"),
         }
     }
 

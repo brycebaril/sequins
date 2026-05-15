@@ -26,6 +26,11 @@ pub mod metric_grouping;
 /// Data models for traces, logs, metrics, and profiles
 pub mod models;
 /// pprof binary format parser
+#[cfg(not(target_os = "windows"))]
+pub mod pprof_parser;
+/// Windows stub for the pprof parser API
+#[cfg(target_os = "windows")]
+#[path = "pprof_parser_stub.rs"]
 pub mod pprof_parser;
 /// Central registry of promoted attribute columns (semconv + user config)
 pub mod schema_catalog;
