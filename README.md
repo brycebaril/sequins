@@ -45,3 +45,19 @@ sequins overview --target ./data/sequins --window 15m
 ```
 
 These commands are read-only and return structured JSON with predictable top-level fields like `query`, `time_range`, `results`, `warnings`, and `stats`, which makes them easy to wrap from an MCP server or shell-based automation.
+
+## MCP Support
+
+Sequins also includes a native, stdio-based MCP server for local AI tooling:
+
+```bash
+sequins mcp --target ./data/sequins
+```
+
+The MCP server is read-only in v1 and exposes:
+
+- Tools: `overview`, `services`, `traces`, `logs`, `metrics`, and advanced `query`
+- Resources: server metadata and a compact current overview snapshot
+- Prompts: common local diagnosis workflows for summarization, service error investigation, and trace/log comparison
+
+Each tool uses the same local-path or daemon-target semantics as the CLI, starts from the configured default target, and allows per-call target overrides when needed.

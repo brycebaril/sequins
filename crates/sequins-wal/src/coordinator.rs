@@ -91,14 +91,18 @@ impl Wal {
     /// epoch.  Pass `clock.now_ns()` from your `NowTime` provider rather than
     /// calling `SystemTime::now()` directly.
     pub async fn append(&self, payload: WalPayload, timestamp_ns: u64) -> Result<u64> {
-        // Allocate sequence number
+        let mut writer = self.writer.write().await;
+
+        // Allocate the sequence while holding the writer lock so the assigned
+        // sequence cannot race ahead of an earlier entry that is still waiting
+        // to be appended. This keeps the append order monotonic even under
+        // concurrent ingestion.
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
 
         // Create entry with caller-provided timestamp
         let entry = WalEntry::new(seq, timestamp_ns, payload);
 
         // Write to segment
-        let mut writer = self.writer.write().await;
         writer.append(&entry).await?;
 
         // Update segment metadata
@@ -406,6 +410,57 @@ mod tests {
 
         writer_handle.await.unwrap();
         assert_eq!(received, 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wal_concurrent_appends_persist_in_sequence_order() {
+        let store = Arc::new(InMemory::new());
+        let config = WalConfig {
+            flush_interval: 1,
+            ..Default::default()
+        };
+        let wal = Arc::new(Wal::new(store, config).await.unwrap());
+
+        let append_count = 200u64;
+        let mut handles = Vec::new();
+        for _ in 0..append_count {
+            let wal = wal.clone();
+            handles.push(tokio::spawn(async move {
+                wal.append(
+                    WalPayload::Traces(
+                        opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest::default(),
+                    ),
+                    0,
+                )
+                .await
+            }));
+        }
+
+        let mut returned = Vec::new();
+        for handle in handles {
+            returned.push(handle.await.unwrap().unwrap());
+        }
+        returned.sort_unstable();
+        assert_eq!(returned.len() as u64, append_count);
+        assert_eq!(returned.first().copied(), Some(1));
+        assert_eq!(returned.last().copied(), Some(append_count));
+        assert!(
+            returned
+                .iter()
+                .copied()
+                .eq(1..=append_count),
+            "append() should return a contiguous monotonic sequence range"
+        );
+
+        wal.flush().await.unwrap();
+
+        let entries = wal.read_range(1, append_count).await.unwrap();
+        let persisted: Vec<u64> = entries.iter().map(|entry| entry.seq).collect();
+        assert_eq!(persisted.len() as u64, append_count);
+        assert!(
+            persisted.iter().copied().eq(1..=append_count),
+            "persisted WAL entries should remain in contiguous sequence order"
+        );
     }
 
     #[tokio::test]

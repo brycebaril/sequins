@@ -264,7 +264,11 @@ mod tests {
     #[test]
     fn normalizes_unix_path_to_file_uri() {
         let uri = normalize_local_uri("/tmp/sequins").unwrap();
-        assert_eq!(uri, "file:///tmp/sequins");
+        if cfg!(windows) {
+            assert_eq!(uri, "file:///C:/tmp/sequins");
+        } else {
+            assert_eq!(uri, "file:///tmp/sequins");
+        }
     }
 
     #[test]

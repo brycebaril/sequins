@@ -11,6 +11,7 @@ use tracing::{error, info};
 
 mod agent;
 mod ingest;
+mod mcp;
 mod query;
 mod query_adapter;
 
@@ -163,6 +164,13 @@ enum Command {
         /// Output format
         #[arg(short, long, default_value = "table")]
         format: OutputFormat,
+    },
+
+    /// Run the native Sequins MCP server over stdio
+    Mcp {
+        /// Default database path (local) or query endpoint URL (remote)
+        #[arg(short, long)]
+        target: String,
     },
 
     /// Ingest telemetry data from OTLP files
@@ -389,6 +397,8 @@ async fn main() -> Result<()> {
             format,
         } => query::execute(query_str, target, format).await,
 
+        Command::Mcp { target } => mcp::serve(mcp::McpArgs { target }).await,
+
         Command::Ingest {
             file,
             signal,
@@ -513,6 +523,20 @@ mod tests {
                 assert_eq!(window, "6h");
             }
             _ => panic!("Expected Services command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_mcp_command() {
+        let args = vec!["sequins", "mcp", "--target", "http://localhost:4319"];
+        let cli = Cli::try_parse_from(args);
+        assert!(cli.is_ok(), "Expected mcp command to parse successfully");
+
+        match cli.unwrap().command {
+            Command::Mcp { target } => {
+                assert_eq!(target, "http://localhost:4319");
+            }
+            _ => panic!("Expected Mcp command"),
         }
     }
 

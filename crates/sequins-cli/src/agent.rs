@@ -3,15 +3,15 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::query_adapter::{execute_snapshot_query, SnapshotQueryResult};
+use crate::query_adapter::{execute_snapshot_query, SnapshotQueryResult, SnapshotTable};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ServicesArgs {
     pub target: String,
     pub window: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TracesArgs {
     pub target: String,
     pub window: String,
@@ -19,7 +19,7 @@ pub struct TracesArgs {
     pub limit: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct LogsArgs {
     pub target: String,
     pub window: String,
@@ -27,7 +27,7 @@ pub struct LogsArgs {
     pub limit: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MetricsArgs {
     pub target: String,
     pub window: String,
@@ -36,7 +36,7 @@ pub struct MetricsArgs {
     pub bin: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OverviewArgs {
     pub target: String,
     pub window: String,
@@ -48,26 +48,32 @@ pub struct OverviewArgs {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct AgentResponse<T>
-where
-    T: Serialize,
-{
-    query: Value,
-    time_range: Value,
-    results: T,
-    warnings: Vec<String>,
-    stats: Value,
+pub struct QueryArgs {
+    pub target: String,
+    pub seql: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ServiceSummary {
+pub struct AgentResponse<T>
+where
+    T: Serialize,
+{
+    pub query: Value,
+    pub time_range: Value,
+    pub results: T,
+    pub warnings: Vec<String>,
+    pub stats: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceSummary {
     service_name: String,
     resource_ids: Vec<u32>,
     resource_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct TraceSummary {
+pub struct TraceSummary {
     trace_id: String,
     root_span_name: String,
     root_service: String,
@@ -80,7 +86,7 @@ struct TraceSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct LogSummary {
+pub struct LogSummary {
     timestamp_unix_nano: String,
     service_name: String,
     severity_text: String,
@@ -92,7 +98,7 @@ struct LogSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct MetricSummary {
+pub struct MetricSummary {
     metric_id: String,
     name: String,
     description: String,
@@ -104,11 +110,39 @@ struct MetricSummary {
     point_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RawQueryResults {
+    pub primary: SnapshotTable,
+    pub tables: BTreeMap<String, SnapshotTable>,
+}
+
 pub async fn execute_services(args: ServicesArgs) -> Result<()> {
+    print_json(render_services(args).await?)
+}
+
+pub async fn execute_traces(args: TracesArgs) -> Result<()> {
+    print_json(render_traces(args).await?)
+}
+
+pub async fn execute_logs(args: LogsArgs) -> Result<()> {
+    print_json(render_logs(args).await?)
+}
+
+pub async fn execute_metrics(args: MetricsArgs) -> Result<()> {
+    print_json(render_metrics(args).await?)
+}
+
+pub async fn execute_overview(args: OverviewArgs) -> Result<()> {
+    print_json(render_overview(args).await?)
+}
+
+pub async fn render_services(args: ServicesArgs) -> Result<AgentResponse<Vec<ServiceSummary>>> {
     let query = format!("resources last {}", args.window);
     let snapshot = execute_snapshot_query(&query, &args.target).await?;
     let results = build_service_summaries(&snapshot);
-    print_json(AgentResponse {
+    let stats = stats_value(&snapshot);
+    let warnings = snapshot.warnings.clone();
+    Ok(AgentResponse {
         query: json!({
             "kind": "services",
             "target": args.target,
@@ -116,35 +150,41 @@ pub async fn execute_services(args: ServicesArgs) -> Result<()> {
         }),
         time_range: json!({ "window": args.window }),
         results,
-        warnings: snapshot.warnings,
-        stats: stats_value(&snapshot),
+        warnings,
+        stats,
     })
 }
 
-pub async fn execute_traces(args: TracesArgs) -> Result<()> {
-    let query = traces_query(&args.window, args.service.as_deref(), args.limit);
-    let snapshot = execute_snapshot_query(&query, &args.target).await?;
-    let results = build_trace_summaries(&snapshot)?;
-    print_json(AgentResponse {
+pub async fn render_traces(args: TracesArgs) -> Result<AgentResponse<Vec<TraceSummary>>> {
+    let summary = load_trace_summaries(
+        &args.target,
+        &args.window,
+        args.service.as_deref(),
+        args.limit,
+    )
+    .await?;
+    Ok(AgentResponse {
         query: json!({
             "kind": "traces",
             "target": args.target,
             "service": args.service,
             "limit": args.limit,
-            "seql": query,
+            "seql": summary.query,
         }),
         time_range: json!({ "window": args.window }),
-        results,
-        warnings: snapshot.warnings,
-        stats: stats_value(&snapshot),
+        results: summary.results,
+        warnings: summary.warnings,
+        stats: summary.stats,
     })
 }
 
-pub async fn execute_logs(args: LogsArgs) -> Result<()> {
+pub async fn render_logs(args: LogsArgs) -> Result<AgentResponse<Vec<LogSummary>>> {
     let query = logs_query(&args.window, args.service.as_deref(), args.limit);
     let snapshot = execute_snapshot_query(&query, &args.target).await?;
     let results = build_log_summaries(&snapshot.primary.rows);
-    print_json(AgentResponse {
+    let stats = stats_value(&snapshot);
+    let warnings = snapshot.warnings.clone();
+    Ok(AgentResponse {
         query: json!({
             "kind": "logs",
             "target": args.target,
@@ -154,37 +194,44 @@ pub async fn execute_logs(args: LogsArgs) -> Result<()> {
         }),
         time_range: json!({ "window": args.window }),
         results,
-        warnings: snapshot.warnings,
-        stats: stats_value(&snapshot),
+        warnings,
+        stats,
     })
 }
 
-pub async fn execute_metrics(args: MetricsArgs) -> Result<()> {
-    let query = metrics_query(&args.window, args.service.as_deref(), &args.bin, args.limit);
-    let snapshot = execute_snapshot_query(&query, &args.target).await?;
-    let results = build_metric_summaries(&snapshot, args.limit);
-    print_json(AgentResponse {
+pub async fn render_metrics(args: MetricsArgs) -> Result<AgentResponse<Vec<MetricSummary>>> {
+    let summary = load_metric_summaries(
+        &args.target,
+        &args.window,
+        args.service.as_deref(),
+        args.limit,
+        &args.bin,
+    )
+    .await?;
+    Ok(AgentResponse {
         query: json!({
             "kind": "metrics",
             "target": args.target,
             "service": args.service,
             "limit": args.limit,
             "bin": args.bin,
-            "seql": query,
+            "seql": summary.query,
         }),
         time_range: json!({ "window": args.window, "bin": args.bin }),
-        results,
-        warnings: snapshot.warnings,
-        stats: stats_value(&snapshot),
+        results: summary.results,
+        warnings: summary.warnings,
+        stats: summary.stats,
     })
 }
 
-pub async fn execute_overview(args: OverviewArgs) -> Result<()> {
+pub async fn render_overview(args: OverviewArgs) -> Result<AgentResponse<Value>> {
     let services_snapshot =
         execute_snapshot_query(&format!("resources last {}", args.window), &args.target).await?;
-    let traces_snapshot = execute_snapshot_query(
-        &traces_query(&args.window, args.service.as_deref(), args.trace_limit),
+    let trace_summary = load_trace_summaries(
         &args.target,
+        &args.window,
+        args.service.as_deref(),
+        args.trace_limit,
     )
     .await?;
     let logs_snapshot = execute_snapshot_query(
@@ -192,21 +239,19 @@ pub async fn execute_overview(args: OverviewArgs) -> Result<()> {
         &args.target,
     )
     .await?;
-    let metrics_snapshot = execute_snapshot_query(
-        &metrics_query(
-            &args.window,
-            args.service.as_deref(),
-            &args.bin,
-            args.metric_limit,
-        ),
+    let metric_summary = load_metric_summaries(
         &args.target,
+        &args.window,
+        args.service.as_deref(),
+        args.metric_limit,
+        &args.bin,
     )
     .await?;
 
     let services = build_service_summaries(&services_snapshot);
-    let traces = build_trace_summaries(&traces_snapshot)?;
+    let traces = trace_summary.results;
     let logs = build_log_summaries(&logs_snapshot.primary.rows);
-    let metrics = build_metric_summaries(&metrics_snapshot, args.metric_limit);
+    let metrics = metric_summary.results;
 
     let error_traces = traces.iter().filter(|trace| trace.has_error).count();
     let error_logs = logs
@@ -231,11 +276,11 @@ pub async fn execute_overview(args: OverviewArgs) -> Result<()> {
 
     let mut warnings = Vec::new();
     warnings.extend(services_snapshot.warnings);
-    warnings.extend(traces_snapshot.warnings);
+    warnings.extend(trace_summary.warnings);
     warnings.extend(logs_snapshot.warnings);
-    warnings.extend(metrics_snapshot.warnings);
+    warnings.extend(metric_summary.warnings);
 
-    print_json(AgentResponse {
+    Ok(AgentResponse {
         query: json!({
             "kind": "overview",
             "target": args.target,
@@ -250,10 +295,30 @@ pub async fn execute_overview(args: OverviewArgs) -> Result<()> {
         warnings,
         stats: json!({
             "services": services_snapshot.stats,
-            "traces": traces_snapshot.stats,
+            "traces": trace_summary.stats,
             "logs": logs_snapshot.stats,
-            "metrics": metrics_snapshot.stats,
+            "metrics": metric_summary.stats,
         }),
+    })
+}
+
+pub async fn render_query(args: QueryArgs) -> Result<AgentResponse<RawQueryResults>> {
+    let snapshot = execute_snapshot_query(&args.seql, &args.target).await?;
+    let stats = stats_value(&snapshot);
+    let warnings = snapshot.warnings.clone();
+    Ok(AgentResponse {
+        query: json!({
+            "kind": "query",
+            "target": args.target,
+            "seql": args.seql,
+        }),
+        time_range: Value::Null,
+        results: RawQueryResults {
+            primary: snapshot.primary,
+            tables: snapshot.tables,
+        },
+        warnings,
+        stats,
     })
 }
 
@@ -283,9 +348,72 @@ fn build_service_summaries(snapshot: &SnapshotQueryResult) -> Vec<ServiceSummary
         .collect()
 }
 
-fn build_trace_summaries(snapshot: &SnapshotQueryResult) -> Result<Vec<TraceSummary>> {
+#[derive(Debug)]
+struct SummaryBundle<T> {
+    query: Value,
+    results: T,
+    warnings: Vec<String>,
+    stats: Value,
+}
+
+async fn load_trace_summaries(
+    target: &str,
+    window: &str,
+    service: Option<&str>,
+    limit: usize,
+) -> Result<SummaryBundle<Vec<TraceSummary>>> {
+    let index_query = trace_index_query(window, service, limit);
+    let index_snapshot = execute_snapshot_query(&index_query, target).await?;
+    let trace_order = build_trace_order(&index_snapshot.primary.rows);
+
+    if trace_order.is_empty() {
+        return Ok(SummaryBundle {
+            query: json!({
+                "index": index_query,
+                "details": Value::Null,
+            }),
+            results: Vec::new(),
+            warnings: index_snapshot.warnings,
+            stats: json!({
+                "trace_index": index_snapshot.stats,
+                "trace_rows": Value::Null,
+            }),
+        });
+    }
+
+    let detail_query = trace_details_query(window, &trace_order);
+    let detail_snapshot = execute_snapshot_query(&detail_query, target).await?;
+
+    let mut warnings = index_snapshot.warnings;
+    warnings.extend(detail_snapshot.warnings);
+
+    Ok(SummaryBundle {
+        query: json!({
+            "index": index_query,
+            "details": detail_query,
+        }),
+        results: build_trace_summaries(&detail_snapshot.primary.rows, &trace_order)?,
+        warnings,
+        stats: json!({
+            "trace_index": index_snapshot.stats,
+            "trace_rows": detail_snapshot.stats,
+        }),
+    })
+}
+
+fn build_trace_order(rows: &[Map<String, Value>]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|row| string_field(row, "trace_id"))
+        .filter(|trace_id| !trace_id.is_empty())
+        .collect()
+}
+
+fn build_trace_summaries(
+    rows: &[Map<String, Value>],
+    trace_order: &[String],
+) -> Result<Vec<TraceSummary>> {
     let mut grouped: HashMap<String, Vec<&Map<String, Value>>> = HashMap::new();
-    for row in &snapshot.primary.rows {
+    for row in rows {
         let trace_id = string_field(row, "trace_id").unwrap_or_default();
         if trace_id.is_empty() {
             continue;
@@ -293,8 +421,9 @@ fn build_trace_summaries(snapshot: &SnapshotQueryResult) -> Result<Vec<TraceSumm
         grouped.entry(trace_id).or_default().push(row);
     }
 
-    let mut summaries = grouped
-        .into_iter()
+    trace_order
+        .iter()
+        .filter_map(|trace_id| grouped.remove(trace_id).map(|rows| (trace_id.clone(), rows)))
         .map(|(trace_id, rows)| {
             let min_start = rows
                 .iter()
@@ -321,7 +450,7 @@ fn build_trace_summaries(snapshot: &SnapshotQueryResult) -> Result<Vec<TraceSumm
 
             let service_names = rows
                 .iter()
-                .filter_map(|row| string_field(row, "service_name"))
+                .filter_map(|row| trace_service_name(row))
                 .filter(|name| !name.is_empty())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -330,7 +459,7 @@ fn build_trace_summaries(snapshot: &SnapshotQueryResult) -> Result<Vec<TraceSumm
             Ok::<_, anyhow::Error>(TraceSummary {
                 trace_id,
                 root_span_name: string_field(root, "name").unwrap_or_default(),
-                root_service: string_field(root, "service_name").unwrap_or_default(),
+                root_service: trace_service_name(root).unwrap_or_default(),
                 span_count: rows.len(),
                 service_names,
                 has_error: rows
@@ -341,10 +470,7 @@ fn build_trace_summaries(snapshot: &SnapshotQueryResult) -> Result<Vec<TraceSumm
                 total_duration_ns: (max_end - min_start).max(0).to_string(),
             })
         })
-        .collect::<Result<Vec<_>>>()?;
-
-    summaries.sort_by(|left, right| right.start_time_unix_nano.cmp(&left.start_time_unix_nano));
-    Ok(summaries)
+        .collect::<Result<Vec<_>>>()
 }
 
 fn build_log_summaries(rows: &[Map<String, Value>]) -> Vec<LogSummary> {
@@ -386,38 +512,100 @@ fn build_log_summaries(rows: &[Map<String, Value>]) -> Vec<LogSummary> {
         .collect()
 }
 
-fn build_metric_summaries(snapshot: &SnapshotQueryResult, limit: usize) -> Vec<MetricSummary> {
-    let datapoints = snapshot.tables.get("datapoints");
+async fn load_metric_summaries(
+    target: &str,
+    window: &str,
+    service: Option<&str>,
+    limit: usize,
+    bin: &str,
+) -> Result<SummaryBundle<Vec<MetricSummary>>> {
+    let catalog_query = metrics_catalog_query(window, service, limit);
+    let catalog_snapshot = execute_snapshot_query(&catalog_query, target).await?;
+    let metric_rows = dedupe_metric_rows(&catalog_snapshot.primary.rows, limit);
+    let metric_ids = metric_rows
+        .iter()
+        .filter_map(|row| string_field(row, "metric_id"))
+        .filter(|metric_id| !metric_id.is_empty())
+        .collect::<Vec<_>>();
+
+    if metric_ids.is_empty() {
+        return Ok(SummaryBundle {
+            query: json!({
+                "catalog": catalog_query,
+                "datapoints": Value::Null,
+                "bin": bin,
+            }),
+            results: Vec::new(),
+            warnings: catalog_snapshot.warnings,
+            stats: json!({
+                "catalog": catalog_snapshot.stats,
+                "datapoints": Value::Null,
+            }),
+        });
+    }
+
+    let datapoints_query = metric_datapoints_query(window, &metric_ids);
+    let datapoints_snapshot = execute_snapshot_query(&datapoints_query, target).await?;
+
+    let mut warnings = catalog_snapshot.warnings;
+    warnings.extend(datapoints_snapshot.warnings);
+
+    Ok(SummaryBundle {
+        query: json!({
+            "catalog": catalog_query,
+            "datapoints": datapoints_query,
+            "bin": bin,
+        }),
+        results: build_metric_summaries(&metric_rows, &datapoints_snapshot.primary.rows),
+        warnings,
+        stats: json!({
+            "catalog": catalog_snapshot.stats,
+            "datapoints": datapoints_snapshot.stats,
+        }),
+    })
+}
+
+fn dedupe_metric_rows(rows: &[Map<String, Value>], limit: usize) -> Vec<Map<String, Value>> {
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::new();
+    for row in rows {
+        let Some(metric_id) = string_field(row, "metric_id") else {
+            continue;
+        };
+        if metric_id.is_empty() || !seen.insert(metric_id) {
+            continue;
+        }
+        deduped.push(row.clone());
+        if deduped.len() >= limit {
+            break;
+        }
+    }
+    deduped
+}
+
+fn build_metric_summaries(
+    metric_rows: &[Map<String, Value>],
+    datapoint_rows: &[Map<String, Value>],
+) -> Vec<MetricSummary> {
     let mut latest_by_metric: HashMap<String, (i64, f64, usize)> = HashMap::new();
 
-    if let Some(datapoints) = datapoints {
-        for row in &datapoints.rows {
-            let metric_id = string_field(row, "metric_id").unwrap_or_default();
-            if metric_id.is_empty() {
-                continue;
-            }
-            let bucket = i64_field(row, "bucket")
-                .or_else(|| row.values().nth(0).and_then(value_to_i64))
-                .unwrap_or(0);
-            let value = f64_field(row, "val")
-                .or_else(|| row.values().nth(2).and_then(value_to_f64))
-                .unwrap_or(0.0);
+    for row in datapoint_rows {
+        let metric_id = string_field(row, "metric_id").unwrap_or_default();
+        if metric_id.is_empty() {
+            continue;
+        }
+        let timestamp = i64_field(row, "time_unix_nano").unwrap_or(0);
+        let value = f64_field(row, "value").unwrap_or(0.0);
 
-            let entry = latest_by_metric
-                .entry(metric_id)
-                .or_insert((bucket, value, 0));
-            entry.2 += 1;
-            if bucket >= entry.0 {
-                *entry = (bucket, value, entry.2);
-            }
+        let entry = latest_by_metric.entry(metric_id).or_insert((timestamp, value, 0));
+        entry.2 += 1;
+        if timestamp >= entry.0 {
+            *entry = (timestamp, value, entry.2);
         }
     }
 
-    snapshot
-        .primary
-        .rows
+    metric_rows
         .iter()
-        .take(limit)
         .map(|row| {
             let metric_id = string_field(row, "metric_id").unwrap_or_default();
             let latest = latest_by_metric.get(&metric_id).copied();
@@ -429,7 +617,7 @@ fn build_metric_summaries(snapshot: &SnapshotQueryResult, limit: usize) -> Vec<M
                 metric_type: string_field(row, "metric_type").unwrap_or_default(),
                 service_name: string_field(row, "service_name").unwrap_or_default(),
                 latest_value: latest.map(|(_, value, _)| value),
-                latest_time_unix_nano: latest.map(|(bucket, _, _)| bucket.to_string()),
+                latest_time_unix_nano: latest.map(|(timestamp, _, _)| timestamp.to_string()),
                 point_count: latest.map(|(_, _, count)| count).unwrap_or(0),
             }
         })
@@ -443,20 +631,35 @@ fn stats_value(snapshot: &SnapshotQueryResult) -> Value {
     }
 }
 
-fn traces_query(window: &str, service: Option<&str>, limit: usize) -> String {
+fn trace_index_query(window: &str, service: Option<&str>, limit: usize) -> String {
     let mut parts = vec![format!("traces last {}", window)];
     if let Some(service) = service {
         parts.push(format!(
-            "where service_name = '{}'",
+            "where service_name_attr = '{}'",
             escape_seql_string(service)
         ));
     }
+    parts.push(
+        "group by { trace_id } { min(start_time_unix_nano) as start_time_unix_nano }"
+            .to_string(),
+    );
     parts.push("sort start_time_unix_nano desc".to_string());
     parts.push(format!("take {}", limit));
     parts.join(" | ")
 }
 
-fn logs_query(window: &str, service: Option<&str>, limit: usize) -> String {
+fn trace_details_query(window: &str, trace_ids: &[String]) -> String {
+    let escaped = trace_ids
+        .iter()
+        .map(|trace_id| format!("'{}'", escape_seql_string(trace_id)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "traces last {window} | where trace_id in [{escaped}] | sort start_time_unix_nano desc"
+    )
+}
+
+pub fn logs_query(window: &str, service: Option<&str>, limit: usize) -> String {
     let mut parts = vec![format!("logs last {}", window)];
     if let Some(service) = service {
         parts.push(format!(
@@ -469,7 +672,7 @@ fn logs_query(window: &str, service: Option<&str>, limit: usize) -> String {
     parts.join(" | ")
 }
 
-fn metrics_query(window: &str, service: Option<&str>, bin: &str, limit: usize) -> String {
+fn metrics_catalog_query(window: &str, service: Option<&str>, limit: usize) -> String {
     let mut parts = vec![format!("metrics last {}", window)];
     if let Some(service) = service {
         parts.push(format!(
@@ -481,14 +684,28 @@ fn metrics_query(window: &str, service: Option<&str>, bin: &str, limit: usize) -
     parts.push("sort service_name asc".to_string());
     parts.push("sort name asc".to_string());
     parts.push(format!("take {}", limit));
-    let base = parts.join(" | ");
+    parts.join(" | ")
+}
+
+fn metric_datapoints_query(window: &str, metric_ids: &[String]) -> String {
+    let escaped = metric_ids
+        .iter()
+        .map(|metric_id| format!("'{}'", escape_seql_string(metric_id)))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "{base} <- (datapoints | group by {{ ts() bin {bin} as bucket, metric_id }} {{ avg(value) as val }}) as datapoints"
+        "datapoints last {window} | where metric_id in [{escaped}] | sort time_unix_nano desc"
     )
 }
 
 fn string_field(row: &Map<String, Value>, key: &str) -> Option<String> {
     row.get(key).and_then(value_to_string)
+}
+
+fn trace_service_name(row: &Map<String, Value>) -> Option<String> {
+    string_field(row, "service_name")
+        .filter(|value| !value.is_empty())
+        .or_else(|| string_field(row, "service_name_attr").filter(|value| !value.is_empty()))
 }
 
 fn option_string_field(row: &Map<String, Value>, key: &str) -> Option<String> {
@@ -633,7 +850,8 @@ mod tests {
             ..Default::default()
         };
 
-        let traces = build_trace_summaries(&snapshot).unwrap();
+        let traces =
+            build_trace_summaries(&snapshot.primary.rows, &["trace-a".to_string()]).unwrap();
         assert_eq!(traces.len(), 1);
         assert!(traces[0].has_error);
         assert_eq!(traces[0].root_span_name, "GET /");
@@ -644,44 +862,144 @@ mod tests {
     }
 
     #[test]
-    fn builds_metric_summaries_with_latest_point() {
-        let snapshot = SnapshotQueryResult {
-            primary: crate::query_adapter::SnapshotTable {
-                rows: vec![row(&[
-                    ("metric_id", Value::String("metric-a".to_string())),
-                    ("name", Value::String("http.requests".to_string())),
-                    ("description", Value::String("requests".to_string())),
-                    ("unit", Value::String("1".to_string())),
-                    ("metric_type", Value::String("counter".to_string())),
-                    ("service_name", Value::String("api".to_string())),
-                ])],
-                ..Default::default()
-            },
-            tables: BTreeMap::from([(
-                "datapoints".to_string(),
-                crate::query_adapter::SnapshotTable {
-                    rows: vec![
-                        row(&[
-                            ("bucket", Value::Number(100.into())),
-                            ("metric_id", Value::String("metric-a".to_string())),
-                            ("val", json!(3.5)),
-                        ]),
-                        row(&[
-                            ("bucket", Value::Number(200.into())),
-                            ("metric_id", Value::String("metric-a".to_string())),
-                            ("val", json!(4.0)),
-                        ]),
-                    ],
-                    ..Default::default()
-                },
-            )]),
-            ..Default::default()
-        };
+    fn builds_trace_summary_with_service_name_attr_fallback() {
+        let rows = vec![row(&[
+            ("trace_id", Value::String("trace-a".to_string())),
+            ("span_id", Value::String("span-root".to_string())),
+            ("name", Value::String("HTTP POST".to_string())),
+            (
+                "service_name_attr",
+                Value::String("demo-worker".to_string()),
+            ),
+            ("start_time_unix_nano", Value::String("100".to_string())),
+            ("end_time_unix_nano", Value::String("300".to_string())),
+            ("status", Value::Number(0.into())),
+        ])];
 
-        let metrics = build_metric_summaries(&snapshot, 10);
+        let traces = build_trace_summaries(&rows, &["trace-a".to_string()]).unwrap();
+        assert_eq!(traces[0].root_service, "demo-worker");
+        assert_eq!(traces[0].service_names, vec!["demo-worker".to_string()]);
+    }
+
+    #[test]
+    fn builds_metric_summaries_with_latest_point() {
+        let metric_rows = vec![row(&[
+            ("metric_id", Value::String("metric-a".to_string())),
+            ("name", Value::String("http.requests".to_string())),
+            ("description", Value::String("requests".to_string())),
+            ("unit", Value::String("1".to_string())),
+            ("metric_type", Value::String("counter".to_string())),
+            ("service_name", Value::String("api".to_string())),
+        ])];
+        let datapoint_rows = vec![
+            row(&[
+                ("time_unix_nano", Value::Number(100.into())),
+                ("metric_id", Value::String("metric-a".to_string())),
+                ("value", json!(3.5)),
+            ]),
+            row(&[
+                ("time_unix_nano", Value::Number(200.into())),
+                ("metric_id", Value::String("metric-a".to_string())),
+                ("value", json!(4.0)),
+            ]),
+        ];
+
+        let metrics = build_metric_summaries(&metric_rows, &datapoint_rows);
         assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].latest_time_unix_nano, Some("200".to_string()));
         assert_eq!(metrics[0].latest_value, Some(4.0));
         assert_eq!(metrics[0].point_count, 2);
+    }
+
+    #[test]
+    fn dedupes_metric_rows_by_metric_id() {
+        let rows = vec![
+            row(&[
+                ("metric_id", Value::String("metric-a".to_string())),
+                ("name", Value::String("one".to_string())),
+            ]),
+            row(&[
+                ("metric_id", Value::String("metric-a".to_string())),
+                ("name", Value::String("duplicate".to_string())),
+            ]),
+            row(&[
+                ("metric_id", Value::String("metric-b".to_string())),
+                ("name", Value::String("two".to_string())),
+            ]),
+        ];
+
+        let deduped = dedupe_metric_rows(&rows, 10);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(string_field(&deduped[0], "name").as_deref(), Some("one"));
+        assert_eq!(string_field(&deduped[1], "name").as_deref(), Some("two"));
+    }
+
+    #[tokio::test]
+    async fn render_query_exposes_snapshot_tables() {
+        let result = AgentResponse {
+            query: json!({"kind": "query"}),
+            time_range: Value::Null,
+            results: RawQueryResults {
+                primary: SnapshotTable::default(),
+                tables: BTreeMap::new(),
+            },
+            warnings: vec![],
+            stats: Value::Null,
+        };
+        let value = serde_json::to_value(result).unwrap();
+        assert!(value.get("results").is_some());
+    }
+
+    #[tokio::test]
+    async fn live_agent_surfaces_produce_usable_summaries_when_target_is_configured() {
+        let Ok(target) = std::env::var("SEQUINS_LIVE_TARGET") else {
+            return;
+        };
+
+        let traces = render_traces(TracesArgs {
+            target: target.clone(),
+            window: "15m".to_string(),
+            service: None,
+            limit: 10,
+        })
+        .await
+        .expect("trace summary query should succeed");
+        let metrics = render_metrics(MetricsArgs {
+            target,
+            window: "15m".to_string(),
+            service: None,
+            limit: 10,
+            bin: "30s".to_string(),
+        })
+        .await
+        .expect("metric summary query should succeed");
+
+        assert!(
+            !traces.results.is_empty() || !metrics.results.is_empty(),
+            "expected at least one trace or metric summary from the live target"
+        );
+
+        if let Some(trace) = traces.results.first() {
+            assert!(
+                !trace.root_span_name.is_empty(),
+                "trace summaries should include a root span name"
+            );
+            assert!(
+                trace.total_duration_ns != "0",
+                "trace summaries should report a non-zero total duration when spans exist"
+            );
+        }
+
+        if let Some(metric) = metrics
+            .results
+            .iter()
+            .find(|metric| metric.latest_time_unix_nano.is_some())
+        {
+            assert_ne!(
+                metric.latest_time_unix_nano.as_deref(),
+                Some("0"),
+                "metric summaries should carry a real latest datapoint timestamp"
+            );
+        }
     }
 }

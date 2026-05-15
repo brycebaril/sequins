@@ -13,13 +13,15 @@ use arrow::array::{
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field};
 use arrow::record_batch::RecordBatch;
+use opentelemetry_proto::tonic::common::v1::{any_value::Value as AnyValue, KeyValue};
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-use opentelemetry_proto::tonic::metrics::v1::Metric as OtlpMetric;
+use opentelemetry_proto::tonic::metrics::v1::{Metric as OtlpMetric, NumberDataPoint};
 use sequins_types::arrow_schema::{
     exp_histogram_data_point_schema, histogram_series_data_point_schema, metric_schema,
     series_data_point_schema,
 };
 use sequins_types::models::MetricId;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Determine the metric type string from an OTLP metric's data variant.
@@ -110,7 +112,9 @@ pub fn otlp_metrics_to_batch(
 ///
 /// Extracts `NumberDataPoint`s from Gauge and Sum metrics.
 /// The output schema is `series_data_point_schema()`.
-/// `series_id` is set to 0 (placeholder; resolved at cold-tier write time).
+///
+/// `series_id` is a stable hash of `(metric_id, datapoint attributes)` so
+/// distinct labeled series do not collapse into identical rows in the hot tier.
 pub fn otlp_datapoints_to_batch(
     items: &[(OtlpMetric, u32, u32, String)],
 ) -> Result<RecordBatch, String> {
@@ -120,6 +124,7 @@ pub fn otlp_datapoints_to_batch(
     let mut metric_ids: Vec<String> = Vec::new();
     let mut timestamps: Vec<i64> = Vec::new();
     let mut values: Vec<f64> = Vec::new();
+    let mut attributes: Vec<String> = Vec::new();
 
     for (metric, resource_id, scope_id, _service_name) in items {
         let metric_type = otlp_metric_type(metric);
@@ -146,10 +151,11 @@ pub fn otlp_datapoints_to_batch(
                 Some(Value::AsInt(v)) => *v as f64,
                 None => continue,
             };
-            series_ids.push(0u64);
+            series_ids.push(series_id_for_number_datapoint(&metric_id, point));
             metric_ids.push(metric_id_hex.clone());
             timestamps.push(point.time_unix_nano as i64);
             values.push(value);
+            attributes.push(attributes_json(&point.attributes));
         }
     }
 
@@ -163,6 +169,7 @@ pub fn otlp_datapoints_to_batch(
         Arc::new(StringViewArray::from(metric_ids)) as ArrayRef,
         Arc::new(TimestampNanosecondArray::from(timestamps)) as ArrayRef,
         Arc::new(Float64Array::from(values)) as ArrayRef,
+        Arc::new(StringViewArray::from(attributes)) as ArrayRef,
     ];
 
     debug_assert!(
@@ -179,7 +186,8 @@ pub fn otlp_datapoints_to_batch(
 ///
 /// Extracts `HistogramDataPoint`s from Histogram metrics.
 /// The output schema is `histogram_series_data_point_schema()`.
-/// `series_id` is set to 0 (placeholder; resolved at cold-tier write time).
+///
+/// `series_id` is a stable hash of `(metric_id, datapoint attributes)`.
 pub fn otlp_histograms_to_batch(
     items: &[(OtlpMetric, u32, u32, String)],
 ) -> Result<RecordBatch, String> {
@@ -215,7 +223,7 @@ pub fn otlp_histograms_to_batch(
         };
 
         for point in data_points {
-            series_ids.push(0u64);
+            series_ids.push(series_id_for_attributes(&metric_id, &point.attributes));
             metric_ids.push(metric_id_hex.clone());
             timestamps.push(point.time_unix_nano as i64);
             counts.push(point.count);
@@ -274,7 +282,8 @@ pub fn otlp_histograms_to_batch(
 ///
 /// Extracts `ExponentialHistogramDataPoint`s, preserving the compact scale+offset+counts format.
 /// The output schema is `exp_histogram_data_point_schema()`.
-/// `series_id` is set to 0 (placeholder; resolved at cold-tier write time).
+///
+/// `series_id` is a stable hash of `(metric_id, datapoint attributes)`.
 pub fn otlp_exp_histograms_to_batch(
     items: &[(OtlpMetric, u32, u32, String)],
 ) -> Result<RecordBatch, String> {
@@ -313,7 +322,7 @@ pub fn otlp_exp_histograms_to_batch(
         };
 
         for point in data_points {
-            series_ids.push(0u64);
+            series_ids.push(series_id_for_attributes(&metric_id, &point.attributes));
             metric_ids.push(metric_id_hex.clone());
             timestamps.push(point.time_unix_nano as i64);
             counts.push(point.count);
@@ -387,10 +396,81 @@ pub fn otlp_exp_histograms_to_batch(
     RecordBatch::try_new(schema, arrays).map_err(|e| e.to_string())
 }
 
+fn series_id_for_number_datapoint(metric_id: &MetricId, point: &NumberDataPoint) -> u64 {
+    series_id_for_attributes(metric_id, &point.attributes)
+}
+
+fn attributes_json(attrs: &[KeyValue]) -> String {
+    let mut map = BTreeMap::new();
+    for kv in attrs {
+        let Some(value) = kv.value.as_ref().and_then(|value| value.value.as_ref()) else {
+            continue;
+        };
+        let rendered = match value {
+            AnyValue::StringValue(v) => Some(serde_json::Value::String(v.clone())),
+            AnyValue::BoolValue(v) => Some(serde_json::Value::Bool(*v)),
+            AnyValue::IntValue(v) => Some(serde_json::Value::String(v.to_string())),
+            AnyValue::DoubleValue(v) => serde_json::Number::from_f64(*v).map(serde_json::Value::Number),
+            _ => None,
+        };
+        if let Some(rendered) = rendered {
+            map.insert(kv.key.clone(), rendered);
+        }
+    }
+
+    serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn series_id_for_attributes(metric_id: &MetricId, attrs: &[KeyValue]) -> u64 {
+    const OFFSET: u64 = 14695981039346656037;
+    const PRIME: u64 = 1099511628211;
+
+    let mut hash = OFFSET;
+    for byte in metric_id.as_uuid().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+
+    let mut pairs = attrs
+        .iter()
+        .filter_map(|kv| {
+            let value = kv.value.as_ref()?.value.as_ref()?;
+            let rendered = match value {
+                AnyValue::StringValue(v) => Some(v.clone()),
+                AnyValue::BoolValue(v) => Some(v.to_string()),
+                AnyValue::IntValue(v) => Some(v.to_string()),
+                AnyValue::DoubleValue(v) => Some(v.to_string()),
+                _ => None,
+            }?;
+            Some((kv.key.as_str(), rendered))
+        })
+        .collect::<Vec<_>>();
+    pairs.sort_by(|left, right| left.0.cmp(right.0).then(left.1.cmp(&right.1)));
+
+    for (key, value) in pairs {
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= u64::from(b'=');
+        hash = hash.wrapping_mul(PRIME);
+        for byte in value.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= u64::from(b'\n');
+        hash = hash.wrapping_mul(PRIME);
+    }
+
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue as OtlpAnyValue, KeyValue};
     use opentelemetry_proto::tonic::metrics::v1::{
+        number_data_point::Value as NumberValue,
         exponential_histogram_data_point::Buckets, ExponentialHistogram,
         ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint, NumberDataPoint,
     };
@@ -439,6 +519,55 @@ mod tests {
         let batch = otlp_datapoints_to_batch(&items).unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(batch.schema(), series_data_point_schema());
+    }
+
+    #[test]
+    fn test_otlp_datapoints_to_batch_assigns_distinct_series_ids() {
+        let items = vec![(
+            OtlpMetric {
+                name: "cpu.usage".to_string(),
+                description: String::new(),
+                unit: String::new(),
+                data: Some(Data::Gauge(Gauge {
+                    data_points: vec![
+                        NumberDataPoint {
+                            time_unix_nano: 2_000_000_000,
+                            value: Some(NumberValue::AsDouble(99.5)),
+                            attributes: vec![KeyValue {
+                                key: "thread.id".to_string(),
+                                value: Some(OtlpAnyValue {
+                                    value: Some(AnyValue::IntValue(1)),
+                                }),
+                            }],
+                            ..Default::default()
+                        },
+                        NumberDataPoint {
+                            time_unix_nano: 2_000_000_000,
+                            value: Some(NumberValue::AsDouble(99.5)),
+                            attributes: vec![KeyValue {
+                                key: "thread.id".to_string(),
+                                value: Some(OtlpAnyValue {
+                                    value: Some(AnyValue::IntValue(2)),
+                                }),
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                })),
+                ..Default::default()
+            },
+            1u32,
+            2u32,
+            "svc".to_string(),
+        )];
+        let batch = otlp_datapoints_to_batch(&items).unwrap();
+        let series_ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        assert_ne!(series_ids.value(0), series_ids.value(1));
     }
 
     #[test]
