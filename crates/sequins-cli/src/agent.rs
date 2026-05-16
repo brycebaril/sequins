@@ -362,19 +362,29 @@ async fn load_trace_summaries(
     service: Option<&str>,
     limit: usize,
 ) -> Result<SummaryBundle<Vec<TraceSummary>>> {
-    let index_query = trace_index_query(window, service, limit);
+    let resources_query = format!("resources last {}", window);
+    let resources_snapshot = execute_snapshot_query(&resources_query, target).await?;
+    let resource_services = build_resource_service_lookup(&resources_snapshot.primary.rows);
+    let filtered_resource_ids =
+        resource_ids_for_service(&resources_snapshot.primary.rows, service).collect::<Vec<_>>();
+
+    let index_query = trace_index_query_with_resources(window, service, &filtered_resource_ids, limit);
     let index_snapshot = execute_snapshot_query(&index_query, target).await?;
     let trace_order = build_trace_order(&index_snapshot.primary.rows);
 
     if trace_order.is_empty() {
+        let mut warnings = resources_snapshot.warnings;
+        warnings.extend(index_snapshot.warnings);
         return Ok(SummaryBundle {
             query: json!({
+                "resources": resources_query,
                 "index": index_query,
                 "details": Value::Null,
             }),
             results: Vec::new(),
-            warnings: index_snapshot.warnings,
+            warnings,
             stats: json!({
+                "resources": resources_snapshot.stats,
                 "trace_index": index_snapshot.stats,
                 "trace_rows": Value::Null,
             }),
@@ -384,17 +394,20 @@ async fn load_trace_summaries(
     let detail_query = trace_details_query(window, &trace_order);
     let detail_snapshot = execute_snapshot_query(&detail_query, target).await?;
 
-    let mut warnings = index_snapshot.warnings;
+    let mut warnings = resources_snapshot.warnings;
+    warnings.extend(index_snapshot.warnings);
     warnings.extend(detail_snapshot.warnings);
 
     Ok(SummaryBundle {
         query: json!({
+            "resources": resources_query,
             "index": index_query,
             "details": detail_query,
         }),
-        results: build_trace_summaries(&detail_snapshot.primary.rows, &trace_order)?,
+        results: build_trace_summaries(&detail_snapshot.primary.rows, &trace_order, &resource_services)?,
         warnings,
         stats: json!({
+            "resources": resources_snapshot.stats,
             "trace_index": index_snapshot.stats,
             "trace_rows": detail_snapshot.stats,
         }),
@@ -411,6 +424,7 @@ fn build_trace_order(rows: &[Map<String, Value>]) -> Vec<String> {
 fn build_trace_summaries(
     rows: &[Map<String, Value>],
     trace_order: &[String],
+    resource_services: &HashMap<u32, String>,
 ) -> Result<Vec<TraceSummary>> {
     let mut grouped: HashMap<String, Vec<&Map<String, Value>>> = HashMap::new();
     for row in rows {
@@ -425,6 +439,10 @@ fn build_trace_summaries(
         .iter()
         .filter_map(|trace_id| grouped.remove(trace_id).map(|rows| (trace_id.clone(), rows)))
         .map(|(trace_id, rows)| {
+            let observed_span_ids = rows
+                .iter()
+                .filter_map(|row| option_string_field(row, "span_id"))
+                .collect::<BTreeSet<_>>();
             let min_start = rows
                 .iter()
                 .filter_map(|row| i64_field(row, "start_time_unix_nano"))
@@ -441,6 +459,18 @@ fn build_trace_summaries(
                 .copied()
                 .or_else(|| {
                     rows.iter()
+                        .filter(|row| {
+                            option_string_field(row, "parent_span_id")
+                                .map(|parent| !observed_span_ids.contains(&parent))
+                                .unwrap_or(false)
+                        })
+                        .min_by_key(|row| {
+                            i64_field(row, "start_time_unix_nano").unwrap_or(i64::MAX)
+                        })
+                        .copied()
+                })
+                .or_else(|| {
+                    rows.iter()
                         .min_by_key(|row| {
                             i64_field(row, "start_time_unix_nano").unwrap_or(i64::MAX)
                         })
@@ -450,7 +480,7 @@ fn build_trace_summaries(
 
             let service_names = rows
                 .iter()
-                .filter_map(|row| trace_service_name(row))
+                .filter_map(|row| trace_service_name(row, resource_services))
                 .filter(|name| !name.is_empty())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -459,7 +489,7 @@ fn build_trace_summaries(
             Ok::<_, anyhow::Error>(TraceSummary {
                 trace_id,
                 root_span_name: string_field(root, "name").unwrap_or_default(),
-                root_service: trace_service_name(root).unwrap_or_default(),
+                root_service: trace_service_name(root, resource_services).unwrap_or_default(),
                 span_count: rows.len(),
                 service_names,
                 has_error: rows
@@ -631,13 +661,27 @@ fn stats_value(snapshot: &SnapshotQueryResult) -> Value {
     }
 }
 
-fn trace_index_query(window: &str, service: Option<&str>, limit: usize) -> String {
+fn trace_index_query_with_resources(
+    window: &str,
+    service: Option<&str>,
+    resource_ids: &[u32],
+    limit: usize,
+) -> String {
     let mut parts = vec![format!("traces last {}", window)];
     if let Some(service) = service {
-        parts.push(format!(
-            "where service_name_attr = '{}'",
-            escape_seql_string(service)
-        ));
+        if resource_ids.is_empty() {
+            parts.push(format!(
+                "where service_name_attr = '{}'",
+                escape_seql_string(service)
+            ));
+        } else {
+            let resource_ids = resource_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("where resource_id in [{resource_ids}]"));
+        }
     }
     parts.push(
         "group by { trace_id } { min(start_time_unix_nano) as start_time_unix_nano }"
@@ -702,10 +746,51 @@ fn string_field(row: &Map<String, Value>, key: &str) -> Option<String> {
     row.get(key).and_then(value_to_string)
 }
 
-fn trace_service_name(row: &Map<String, Value>) -> Option<String> {
+fn trace_service_name(
+    row: &Map<String, Value>,
+    resource_services: &HashMap<u32, String>,
+) -> Option<String> {
     string_field(row, "service_name")
         .filter(|value| !value.is_empty())
         .or_else(|| string_field(row, "service_name_attr").filter(|value| !value.is_empty()))
+        .or_else(|| {
+            u32_field(row, "resource_id").and_then(|resource_id| {
+                resource_services
+                    .get(&resource_id)
+                    .cloned()
+                    .filter(|value| !value.is_empty())
+            })
+        })
+}
+
+fn build_resource_service_lookup(rows: &[Map<String, Value>]) -> HashMap<u32, String> {
+    rows.iter()
+        .filter_map(|row| {
+            let resource_id = u32_field(row, "resource_id")?;
+            let service_name = string_field(row, "service_name")?;
+            if service_name.is_empty() {
+                None
+            } else {
+                Some((resource_id, service_name))
+            }
+        })
+        .collect()
+}
+
+fn resource_ids_for_service<'a>(
+    rows: &'a [Map<String, Value>],
+    service: Option<&'a str>,
+) -> impl Iterator<Item = u32> + 'a {
+    rows.iter().filter_map(move |row| {
+        let requested = service?;
+        let resource_id = u32_field(row, "resource_id")?;
+        let service_name = string_field(row, "service_name")?;
+        if service_name == requested {
+            Some(resource_id)
+        } else {
+            None
+        }
+    })
 }
 
 fn option_string_field(row: &Map<String, Value>, key: &str) -> Option<String> {
@@ -851,7 +936,12 @@ mod tests {
         };
 
         let traces =
-            build_trace_summaries(&snapshot.primary.rows, &["trace-a".to_string()]).unwrap();
+            build_trace_summaries(
+                &snapshot.primary.rows,
+                &["trace-a".to_string()],
+                &HashMap::new(),
+            )
+            .unwrap();
         assert_eq!(traces.len(), 1);
         assert!(traces[0].has_error);
         assert_eq!(traces[0].root_span_name, "GET /");
@@ -876,9 +966,90 @@ mod tests {
             ("status", Value::Number(0.into())),
         ])];
 
-        let traces = build_trace_summaries(&rows, &["trace-a".to_string()]).unwrap();
+        let traces = build_trace_summaries(&rows, &["trace-a".to_string()], &HashMap::new()).unwrap();
         assert_eq!(traces[0].root_service, "demo-worker");
         assert_eq!(traces[0].service_names, vec!["demo-worker".to_string()]);
+    }
+
+    #[test]
+    fn builds_trace_summary_with_resource_service_lookup() {
+        let rows = vec![
+            row(&[
+                ("trace_id", Value::String("trace-a".to_string())),
+                ("span_id", Value::String("root".to_string())),
+                ("parent_span_id", Value::Null),
+                ("name", Value::String("HTTP POST".to_string())),
+                ("resource_id", Value::Number(2238475425u64.into())),
+                ("start_time_unix_nano", Value::Number(1000.into())),
+                ("end_time_unix_nano", Value::Number(2000.into())),
+                ("status", Value::Number(0.into())),
+            ]),
+            row(&[
+                ("trace_id", Value::String("trace-a".to_string())),
+                ("span_id", Value::String("child".to_string())),
+                ("parent_span_id", Value::String("root".to_string())),
+                ("name", Value::String("loadbalancer.POST./generate".to_string())),
+                ("resource_id", Value::Number(2238475425u64.into())),
+                ("start_time_unix_nano", Value::Number(1000.into())),
+                ("end_time_unix_nano", Value::Number(1900.into())),
+                ("status", Value::Number(0.into())),
+            ]),
+        ];
+        let resource_services =
+            HashMap::from([(2238475425u32, "demo-loadbalancer".to_string())]);
+
+        let traces =
+            build_trace_summaries(&rows, &["trace-a".to_string()], &resource_services).unwrap();
+
+        assert_eq!(traces[0].root_service, "demo-loadbalancer");
+        assert_eq!(
+            traces[0].service_names,
+            vec!["demo-loadbalancer".to_string()]
+        );
+    }
+
+    #[test]
+    fn builds_trace_summary_prefers_span_with_missing_parent_over_earliest_child() {
+        let rows = vec![
+            row(&[
+                ("trace_id", Value::String("trace-a".to_string())),
+                ("span_id", Value::String("redis-keys".to_string())),
+                ("parent_span_id", Value::String("manual-span".to_string())),
+                ("name", Value::String("keys".to_string())),
+                ("resource_id", Value::Number(2238475425u64.into())),
+                ("start_time_unix_nano", Value::Number(1000.into())),
+                ("end_time_unix_nano", Value::Number(1200.into())),
+                ("status", Value::Number(0.into())),
+            ]),
+            row(&[
+                ("trace_id", Value::String("trace-a".to_string())),
+                ("span_id", Value::String("manual-span".to_string())),
+                ("parent_span_id", Value::String("http-span".to_string())),
+                ("name", Value::String("loadbalancer.POST./generate".to_string())),
+                ("resource_id", Value::Number(2238475425u64.into())),
+                ("start_time_unix_nano", Value::Number(1000.into())),
+                ("end_time_unix_nano", Value::Number(2000.into())),
+                ("status", Value::Number(0.into())),
+            ]),
+            row(&[
+                ("trace_id", Value::String("trace-a".to_string())),
+                ("span_id", Value::String("http-span".to_string())),
+                ("parent_span_id", Value::String("missing-upstream".to_string())),
+                ("name", Value::String("HTTP POST".to_string())),
+                ("resource_id", Value::Number(2238475425u64.into())),
+                ("start_time_unix_nano", Value::Number(1000.into())),
+                ("end_time_unix_nano", Value::Number(3000.into())),
+                ("status", Value::Number(0.into())),
+            ]),
+        ];
+        let resource_services =
+            HashMap::from([(2238475425u32, "demo-loadbalancer".to_string())]);
+
+        let traces =
+            build_trace_summaries(&rows, &["trace-a".to_string()], &resource_services).unwrap();
+
+        assert_eq!(traces[0].root_span_name, "HTTP POST");
+        assert_eq!(traces[0].root_service, "demo-loadbalancer");
     }
 
     #[test]
