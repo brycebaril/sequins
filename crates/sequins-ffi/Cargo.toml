@@ -23,6 +23,7 @@ sequins-view               = { workspace = true }
 arrow                      = { workspace = true }
 arrow-flight               = { workspace = true }
 sequins-storage            = { workspace = true }
+sequins-cold-tier          = { workspace = true }
 sequins-datafusion-backend = { workspace = true }
 sequins-server             = { workspace = true }
 sequins-client             = { workspace = true }

@@ -5,6 +5,7 @@ use sequins_traits::QueryApi;
 use std::sync::Arc;
 
 #[tokio::test]
+#[ignore = "points at the original author's local ~/Library/Application Support/SequinsSwift/sequins.db fixture; not reproducible elsewhere"]
 async fn check_vortex_query() {
     let mut config = StorageConfig::default();
     config.cold_tier.uri = format!(

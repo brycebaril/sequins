@@ -6,7 +6,7 @@ use tempfile::TempDir;
 pub async fn create_test_cold_tier() -> (super::cold_tier::ColdTier, TempDir) {
     let temp_dir = TempDir::new().unwrap();
     let config = ColdTierConfig {
-        uri: format!("file://{}", temp_dir.path().display()),
+        uri: super::helpers::path_to_file_uri(temp_dir.path()),
         row_block_size: 1000,
         compact_encodings: true,
         companion_index: CompanionIndexConfig {

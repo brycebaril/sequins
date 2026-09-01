@@ -25,7 +25,7 @@ fn create_test_config_with_node(temp_dir: &TempDir, node_id: Option<&str>) -> St
             max_entries: 1000,
         },
         cold_tier: ColdTierConfig {
-            uri: format!("file://{}", temp_dir.path().display()),
+            uri: sequins_cold_tier::helpers::path_to_file_uri(temp_dir.path()),
             row_block_size: 1000,
             compact_encodings: true,
             companion_index: CompanionIndexConfig {
@@ -518,7 +518,7 @@ async fn test_retention_cleanup_deletes_old_files() {
             max_entries: 1000,
         },
         cold_tier: ColdTierConfig {
-            uri: format!("file://{}", temp_dir.path().display()),
+            uri: sequins_cold_tier::helpers::path_to_file_uri(temp_dir.path()),
             row_block_size: 1000,
             compact_encodings: true,
             companion_index: CompanionIndexConfig {

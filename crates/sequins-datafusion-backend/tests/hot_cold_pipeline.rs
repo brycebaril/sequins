@@ -39,7 +39,7 @@ async fn make_storage_backend(
             max_entries: 10_000,
         },
         cold_tier: ColdTierConfig {
-            uri: format!("file://{}", temp_dir.path().display()),
+            uri: sequins_cold_tier::helpers::path_to_file_uri(temp_dir.path()),
             row_block_size: 1000,
             compact_encodings: false,
             companion_index: CompanionIndexConfig {

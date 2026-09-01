@@ -34,6 +34,18 @@ pub fn store_base_path(uri: &str) -> &str {
     }
 }
 
+/// Convert a local filesystem path into a `file://` URI that the storage stack
+/// can round-trip on every platform: backslashes are normalized to forward
+/// slashes. On Windows the drive letter is kept directly after the scheme
+/// (`C:\x` → `file://C:/x`) so that [`store_base_path`] yields a valid OS path
+/// (`C:/x`) — a leading slash (`/C:/x`) is not a valid Windows path. Passing a
+/// backslash path through unnormalized makes object_store's `LocalFileSystem`
+/// percent-encode the backslashes and fail to convert the URL back to a path.
+pub fn path_to_file_uri(path: &std::path::Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    format!("file://{normalized}")
+}
+
 #[cfg(test)]
 mod store_base_path_tests {
     use super::store_base_path;
@@ -60,6 +72,36 @@ mod store_base_path_tests {
     #[test]
     fn bucket_root_has_empty_prefix() {
         assert_eq!(store_base_path("s3://bucket"), "");
+    }
+}
+
+#[cfg(test)]
+mod path_to_file_uri_tests {
+    use super::path_to_file_uri;
+    use std::path::Path;
+
+    #[test]
+    fn unix_paths_get_three_slashes() {
+        assert_eq!(path_to_file_uri(Path::new("/var/data")), "file:///var/data");
+    }
+
+    #[test]
+    fn windows_paths_get_forward_slashes() {
+        assert_eq!(
+            path_to_file_uri(Path::new(r"C:\Users\sequins\data")),
+            "file://C:/Users/sequins/data"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new(r"C:/Users/sequins/data")),
+            "file://C:/Users/sequins/data"
+        );
+    }
+
+    #[test]
+    fn round_trips_through_store_base_path() {
+        use super::store_base_path;
+        let uri = path_to_file_uri(Path::new(r"C:\Users\sequins\data"));
+        assert_eq!(store_base_path(&uri), "C:/Users/sequins/data");
     }
 }
 

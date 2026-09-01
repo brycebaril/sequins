@@ -122,7 +122,7 @@ impl TestStorageBuilder {
                 max_entries: self.hot_tier_max_entries,
             },
             cold_tier: ColdTierConfig {
-                uri: format!("file://{}", temp_dir.path().display()),
+                uri: sequins_cold_tier::helpers::path_to_file_uri(temp_dir.path()),
                 row_block_size: self.cold_tier_row_block_size,
                 compact_encodings: true,
                 companion_index: CompanionIndexConfig {

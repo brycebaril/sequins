@@ -6216,6 +6216,7 @@ dependencies = [
  "seql-parser",
  "sequins-assistant",
  "sequins-client",
+ "sequins-cold-tier",
  "sequins-datafusion-backend",
  "sequins-flight",
  "sequins-metadata",

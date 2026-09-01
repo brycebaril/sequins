@@ -117,7 +117,8 @@ pub extern "C" fn sequins_data_source_new_local(
 
     // Create Storage configuration
     let mut config = sequins_storage::config::StorageConfig::default();
-    config.cold_tier.uri = format!("file://{}", path_str);
+    config.cold_tier.uri =
+        sequins_cold_tier::helpers::path_to_file_uri(std::path::Path::new(path_str));
 
     let storage = match crate::runtime::RUNTIME.block_on(Storage::new(config)) {
         Ok(s) => Arc::new(s),
