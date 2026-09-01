@@ -11,10 +11,14 @@ description = "pprof binary format parser for Sequins (isolates pprof/prost depe
 sequins-traits = { workspace = true }
 sequins-types  = { workspace = true }
 
-# Profile parsing (CPU profiler features disabled)
-pprof       = { workspace = true }
+# Profile parsing (CPU profiler features disabled).
+# The pprof crate does not compile on Windows (nix/pthread code built even with
+# default features off), so it is only pulled in on non-Windows targets.
 prost       = { workspace = true }
 prost-types = { workspace = true }
 
 # Utilities
 uuid = { workspace = true }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+pprof = { workspace = true }
