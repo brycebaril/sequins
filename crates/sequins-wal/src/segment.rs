@@ -1,5 +1,6 @@
 use crate::entry::WalEntry;
 use crate::error::{Result, WalError};
+use bytes::{BufMut, BytesMut};
 use object_store::{path::Path, ObjectStore, ObjectStoreExt};
 use std::sync::Arc;
 
@@ -86,9 +87,31 @@ impl WalSegment {
             return Ok(());
         }
 
-        let bytes = bytes::Bytes::from(std::mem::take(&mut self.buffer));
+        // A segment can be flushed more than once before it is rotated, and
+        // object-store `put` replaces the whole object, so the existing bytes
+        // must be read back and re-written ahead of the pending buffer —
+        // otherwise every flush after the first drops the previously flushed
+        // entries of this segment from durable storage.
+        let pending = std::mem::take(&mut self.buffer);
+        let existing = match self.store.get(&self.meta.path).await {
+            Ok(result) => result
+                .bytes()
+                .await
+                .map_err(|e| WalError::Io(format!("Failed to read segment bytes: {}", e)))?,
+            Err(object_store::Error::NotFound { .. }) => bytes::Bytes::new(),
+            Err(e) => {
+                return Err(WalError::Io(format!(
+                    "Failed to read existing WAL segment before flush: {}",
+                    e
+                )))
+            }
+        };
+
+        let mut combined = BytesMut::with_capacity(existing.len() + pending.len());
+        combined.put_slice(&existing);
+        combined.put_slice(&pending);
         self.store
-            .put(&self.meta.path, bytes.into())
+            .put(&self.meta.path, combined.freeze().into())
             .await
             .map_err(|e| WalError::Io(format!("Failed to write WAL segment: {}", e)))?;
 
@@ -232,6 +255,39 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].seq, 2);
         assert_eq!(entries[2].seq, 4);
+    }
+
+    #[tokio::test]
+    async fn segment_flush_preserves_prior_entries() {
+        let store = Arc::new(InMemory::new());
+        let meta = WalSegmentMeta::new(1, 1, "test");
+        let mut segment = WalSegment::new(meta, store.clone());
+
+        let entry1 = WalEntry::new(
+            1,
+            1000,
+            WalPayload::Traces(
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest::default(),
+            ),
+        );
+        let entry2 = WalEntry::new(
+            2,
+            2000,
+            WalPayload::Logs(
+                opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest::default(
+                ),
+            ),
+        );
+
+        segment.append(&entry1).unwrap();
+        segment.flush().await.unwrap();
+        segment.append(&entry2).unwrap();
+        segment.flush().await.unwrap();
+
+        let entries = segment.read_range(1, 2).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].seq, 1);
+        assert_eq!(entries[1].seq, 2);
     }
 
     #[tokio::test]
