@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 mod agent;
 mod ingest;
+mod mcp;
 mod query;
 mod query_adapter;
 mod storage;
@@ -147,6 +148,13 @@ enum Command {
         /// Best paired with `--format jsonl` for piping.
         #[arg(short, long)]
         live: bool,
+    },
+
+    /// Run the native Sequins MCP server over stdio
+    Mcp {
+        /// Default database path (local) or query endpoint URL (remote)
+        #[arg(short, long)]
+        target: String,
     },
 
     /// Ingest telemetry data from OTLP files
@@ -310,6 +318,8 @@ async fn main() -> Result<()> {
             format,
             live,
         } => query::execute(query_str, target, format, live).await,
+
+        Command::Mcp { target } => mcp::serve(mcp::McpArgs { target }).await,
 
         Command::Ingest {
             file,
@@ -550,6 +560,20 @@ mod tests {
                 assert_eq!(metric_limit, 50);
             }
             _ => panic!("Expected Overview command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_mcp_command() {
+        let args = vec!["sequins", "mcp", "--target", "http://localhost:4319"];
+        let cli = Cli::try_parse_from(args);
+        assert!(cli.is_ok(), "Expected mcp command to parse successfully");
+
+        match cli.unwrap().command {
+            Command::Mcp { target } => {
+                assert_eq!(target, "http://localhost:4319");
+            }
+            _ => panic!("Expected Mcp command"),
         }
     }
 
