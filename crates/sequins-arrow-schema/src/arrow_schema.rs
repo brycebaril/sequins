@@ -247,6 +247,7 @@ pub fn metric_data_point_schema() -> Arc<Schema> {
 /// - metric_id: hex UUID identifying the metric
 /// - time_unix_nano: nanosecond precision timestamp (OTLP spec name)
 /// - value: float64 measurement
+/// - attributes: JSON object with datapoint label values
 pub fn series_data_point_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("series_id", DataType::UInt64, false),
@@ -257,6 +258,7 @@ pub fn series_data_point_schema() -> Arc<Schema> {
             false,
         ),
         Field::new("value", DataType::Float64, false),
+        Field::new("attributes", DataType::Utf8View, false),
     ]))
 }
 
@@ -752,7 +754,7 @@ mod tests {
     #[test]
     fn test_series_data_point_schema_fields() {
         let schema = series_data_point_schema();
-        assert_eq!(schema.fields().len(), 4);
+        assert_eq!(schema.fields().len(), 5);
 
         let series_id_field = schema.field_with_name("series_id").unwrap();
         assert_eq!(series_id_field.data_type(), &DataType::UInt64);
@@ -769,6 +771,10 @@ mod tests {
 
         let value_field = schema.field_with_name("value").unwrap();
         assert_eq!(value_field.data_type(), &DataType::Float64);
+
+        let attributes_field = schema.field_with_name("attributes").unwrap();
+        assert_eq!(attributes_field.data_type(), &DataType::Utf8View);
+        assert!(!attributes_field.is_nullable());
     }
 
     #[test]

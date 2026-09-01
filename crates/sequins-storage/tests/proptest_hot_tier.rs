@@ -193,6 +193,14 @@ fn data_points_to_batch(data_points: &[MetricDataPoint]) -> RecordBatch {
         .map(|dp| dp.timestamp.as_nanos())
         .collect();
     let values: Vec<f64> = data_points.iter().map(|dp| dp.value).collect();
+    let attributes: Vec<String> = data_points
+        .iter()
+        .map(|dp| {
+            let ordered: std::collections::BTreeMap<&String, &String> =
+                dp.attributes.iter().collect();
+            serde_json::to_string(&ordered).unwrap_or_else(|_| "{}".to_string())
+        })
+        .collect();
 
     RecordBatch::try_new(
         schema,
@@ -203,6 +211,7 @@ fn data_points_to_batch(data_points: &[MetricDataPoint]) -> RecordBatch {
             )) as _,
             Arc::new(TimestampNanosecondArray::from(timestamps)) as _,
             Arc::new(Float64Array::from(values)) as _,
+            Arc::new(StringViewArray::from(attributes)) as _,
         ],
     )
     .expect("Failed to build data point batch")

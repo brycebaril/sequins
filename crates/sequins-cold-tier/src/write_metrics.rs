@@ -47,8 +47,8 @@ impl ColdTier {
 
         // Step 1: Group data points by metric_id and resolve series IDs
         let mut series_index = self.series_index.write().await;
-        // (series_id, metric_id_hex, timestamp_ns, value)
-        let mut series_data: Vec<(SeriesId, String, i64, f64)> =
+        // (series_id, metric_id_hex, timestamp_ns, value, attributes_json)
+        let mut series_data: Vec<(SeriesId, String, i64, f64, String)> =
             Vec::with_capacity(data_points.len());
 
         // Use metric_id as the metric name (derive from first data point if available)
@@ -61,30 +61,37 @@ impl ColdTier {
         for dp in data_points {
             // Convert attributes to BTreeMap for consistent ordering
             let attrs: BTreeMap<String, String> = dp.attributes.into_iter().collect();
+            let attributes_json =
+                serde_json::to_string(&attrs).unwrap_or_else(|_| "{}".to_string());
             let series_id = series_index.register(&metric_name, attrs);
             series_data.push((
                 series_id,
                 dp.metric_id.to_hex(),
                 dp.timestamp.as_nanos(),
                 dp.value,
+                attributes_json,
             ));
         }
         drop(series_index); // Release write lock
 
         // Step 2: Sort by series_id for optimal storage locality
-        series_data.sort_by_key(|(series_id, _, _, _)| *series_id);
+        series_data.sort_by_key(|(series_id, _, _, _, _)| *series_id);
 
         // Step 3: Build arrays matching series_data_point_schema()
         let series_ids: Vec<u64> = series_data
             .iter()
-            .map(|(id, _, _, _)| id.as_u64())
+            .map(|(id, _, _, _, _)| id.as_u64())
             .collect();
         let metric_id_hexes: Vec<&str> = series_data
             .iter()
-            .map(|(_, mid, _, _)| mid.as_str())
+            .map(|(_, mid, _, _, _)| mid.as_str())
             .collect();
-        let timestamps: Vec<i64> = series_data.iter().map(|(_, _, ts, _)| *ts).collect();
-        let values: Vec<f64> = series_data.iter().map(|(_, _, _, val)| *val).collect();
+        let timestamps: Vec<i64> = series_data.iter().map(|(_, _, ts, _, _)| *ts).collect();
+        let values: Vec<f64> = series_data.iter().map(|(_, _, _, val, _)| *val).collect();
+        let attributes_json: Vec<String> = series_data
+            .iter()
+            .map(|(_, _, _, _, attrs)| attrs.clone())
+            .collect();
 
         let schema = arrow_schema::series_data_point_schema();
 
@@ -94,6 +101,7 @@ impl ColdTier {
             StdArc::new(StringViewArray::from(metric_id_hexes)) as ArrayRef,
             StdArc::new(TimestampNanosecondArray::from(timestamps)) as ArrayRef,
             StdArc::new(Float64Array::from(values)) as ArrayRef,
+            StdArc::new(StringViewArray::from(attributes_json)) as ArrayRef,
         ];
 
         let batch = RecordBatch::try_new(schema.clone(), arrays)
@@ -120,7 +128,7 @@ impl ColdTier {
         // Build (series_id, timestamp_ns, value) input for rollup computation
         let rollup_input: Vec<(SeriesId, i64, f64)> = series_data
             .iter()
-            .map(|(series_id, _, ts, val)| (*series_id, *ts, *val))
+            .map(|(series_id, _, ts, val, _)| (*series_id, *ts, *val))
             .collect();
         let (rollups_1m, rollups_1h, rollups_1d) = compute_metric_rollups(&rollup_input);
 
@@ -166,7 +174,7 @@ impl ColdTier {
         // Step 6b: Extract and write exemplars (top-10% data points by value)
         let exemplar_input: Vec<(u64, i64, f64)> = series_data
             .iter()
-            .map(|(series_id, _, ts, val)| (series_id.as_u64(), *ts, *val))
+            .map(|(series_id, _, ts, val, _)| (series_id.as_u64(), *ts, *val))
             .collect();
         let exemplars = extract_exemplars(&exemplar_input);
         write_exemplars(exemplars, store.clone(), &base, timestamp).await?;

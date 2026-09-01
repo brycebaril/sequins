@@ -67,8 +67,10 @@ impl ColdTier {
         // Build the Arrow schema that matches what write_metric_data_points stores.
         let metric_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("series_id", ArrowDataType::UInt64, false),
+            ArrowField::new("metric_id", ArrowDataType::Utf8View, false),
             ArrowField::new("time_unix_nano", ArrowDataType::Int64, false),
             ArrowField::new("value", ArrowDataType::Float64, false),
+            ArrowField::new("attributes", ArrowDataType::Utf8View, false),
         ]));
 
         let start_ns = start_time.as_nanos();
@@ -132,9 +134,9 @@ impl ColdTier {
                 continue;
             }
 
-            // Expect columns at fixed positions: 0=series_id, 1=time_unix_nano, 2=value
+            // Expect columns at fixed positions: 0=series_id, 2=time_unix_nano
             let series_col = batch.column(0).as_any().downcast_ref::<UInt64Array>();
-            let ts_col = batch.column(1).as_any().downcast_ref::<Int64Array>();
+            let ts_col = batch.column(2).as_any().downcast_ref::<Int64Array>();
 
             let (Some(series_arr), Some(ts_arr)) = (series_col, ts_col) else {
                 continue;
@@ -343,7 +345,7 @@ impl ColdTier {
         series_index: &super::series_index::SeriesIndex,
     ) -> Result<Vec<MetricDataPoint>> {
         use super::series_index::SeriesId;
-        use arrow::array::{Float64Array, Int64Array, UInt64Array};
+        use arrow::array::{Array, Float64Array, Int64Array, StringViewArray, UInt64Array};
         use sequins_types::models::MetricId;
         use std::collections::HashMap;
 
@@ -359,22 +361,29 @@ impl ColdTier {
                 .ok_or_else(|| Error::Storage("Invalid series_id column".to_string()))?;
 
             let timestamps = batch
-                .column(1)
+                .column(2)
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .ok_or_else(|| Error::Storage("Invalid time_unix_nano column".to_string()))?;
 
             let values = batch
-                .column(2)
+                .column(3)
                 .as_any()
                 .downcast_ref::<Float64Array>()
                 .ok_or_else(|| Error::Storage("Invalid value column".to_string()))?;
+
+            let attributes = batch
+                .column(4)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .ok_or_else(|| Error::Storage("Invalid attributes column".to_string()))?;
 
             for row_idx in 0..num_rows {
                 let series_id_u64 = series_ids.value(row_idx);
                 let series_id = SeriesId::new(series_id_u64);
 
-                let (metric_id, attributes) = if let Some(metadata) = series_index.lookup(series_id)
+                let (metric_id, fallback_attributes) = if let Some(metadata) =
+                    series_index.lookup(series_id)
                 {
                     let mid = MetricId::from_name_and_service(&metadata.metric_name, "");
                     let attrs: HashMap<String, String> =
@@ -388,13 +397,19 @@ impl ColdTier {
 
                 let timestamp = Timestamp::from_nanos(timestamps.value(row_idx));
                 let value = values.value(row_idx);
+                let row_attributes = if attributes.is_null(row_idx) {
+                    fallback_attributes
+                } else {
+                    serde_json::from_str::<HashMap<String, String>>(attributes.value(row_idx))
+                        .unwrap_or(fallback_attributes)
+                };
 
                 data_points.push(MetricDataPoint {
                     metric_id,
                     timestamp,
                     start_time: None,
                     value,
-                    attributes,
+                    attributes: row_attributes,
                     resource_id: 0,
                 });
             }
@@ -530,24 +545,34 @@ mod tests {
 
     #[tokio::test]
     async fn test_filter_metric_batches_time_range() {
-        use arrow::array::{Float64Array, Int64Array, UInt64Array};
+        use arrow::array::{Float64Array, Int64Array, StringViewArray, UInt64Array};
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
 
         // Create a test batch with timestamps
         let schema = Arc::new(Schema::new(vec![
             Field::new("series_id", DataType::UInt64, false),
+            Field::new("metric_id", DataType::Utf8View, false),
             Field::new("time_unix_nano", DataType::Int64, false),
             Field::new("value", DataType::Float64, false),
+            Field::new("attributes", DataType::Utf8View, false),
         ]));
 
         let series_ids = UInt64Array::from(vec![1, 2, 3, 4]);
+        let metric_ids = StringViewArray::from(vec!["m1", "m1", "m1", "m1"]);
         let timestamps = Int64Array::from(vec![1000, 2000, 3000, 4000]);
         let values = Float64Array::from(vec![10.0, 20.0, 30.0, 40.0]);
+        let attributes = StringViewArray::from(vec!["{}", "{}", "{}", "{}"]);
 
         let batch = RecordBatch::try_new(
             schema.clone(),
-            vec![Arc::new(series_ids), Arc::new(timestamps), Arc::new(values)],
+            vec![
+                Arc::new(series_ids),
+                Arc::new(metric_ids),
+                Arc::new(timestamps),
+                Arc::new(values),
+                Arc::new(attributes),
+            ],
         )
         .expect("Failed to create batch");
 
@@ -560,24 +585,34 @@ mod tests {
 
     #[tokio::test]
     async fn test_filter_metric_batches_with_series_ids() {
-        use arrow::array::{Float64Array, Int64Array, UInt64Array};
+        use arrow::array::{Float64Array, Int64Array, StringViewArray, UInt64Array};
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
         use std::collections::HashSet;
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("series_id", DataType::UInt64, false),
+            Field::new("metric_id", DataType::Utf8View, false),
             Field::new("time_unix_nano", DataType::Int64, false),
             Field::new("value", DataType::Float64, false),
+            Field::new("attributes", DataType::Utf8View, false),
         ]));
 
         let series_ids = UInt64Array::from(vec![1, 2, 3, 4]);
+        let metric_ids = StringViewArray::from(vec!["m1", "m1", "m1", "m1"]);
         let timestamps = Int64Array::from(vec![2000, 2000, 2000, 2000]);
         let values = Float64Array::from(vec![10.0, 20.0, 30.0, 40.0]);
+        let attributes = StringViewArray::from(vec!["{}", "{}", "{}", "{}"]);
 
         let batch = RecordBatch::try_new(
             schema.clone(),
-            vec![Arc::new(series_ids), Arc::new(timestamps), Arc::new(values)],
+            vec![
+                Arc::new(series_ids),
+                Arc::new(metric_ids),
+                Arc::new(timestamps),
+                Arc::new(values),
+                Arc::new(attributes),
+            ],
         )
         .expect("Failed to create batch");
 
@@ -590,6 +625,51 @@ mod tests {
 
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].num_rows(), 2);
+    }
+
+    #[test]
+    fn test_record_batches_to_metric_data_points_prefers_row_attributes() {
+        use arrow::array::{Float64Array, Int64Array, StringViewArray, UInt64Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use std::collections::{BTreeMap, HashMap};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("series_id", DataType::UInt64, false),
+            Field::new("metric_id", DataType::Utf8View, false),
+            Field::new("time_unix_nano", DataType::Int64, false),
+            Field::new("value", DataType::Float64, false),
+            Field::new("attributes", DataType::Utf8View, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from(vec![42u64])),
+                Arc::new(StringViewArray::from(vec!["metric-hex"])),
+                Arc::new(Int64Array::from(vec![2_000i64])),
+                Arc::new(Float64Array::from(vec![99.5f64])),
+                Arc::new(StringViewArray::from(vec![
+                    r#"{"thread.id":"7","env":"dev"}"#,
+                ])),
+            ],
+        )
+        .expect("Failed to create batch");
+
+        let mut series_index = crate::SeriesIndex::new();
+        let mut fallback = BTreeMap::new();
+        fallback.insert("thread.id".to_string(), "1".to_string());
+        let _ = series_index.register("cpu.usage", fallback);
+
+        let data_points =
+            ColdTier::record_batches_to_metric_data_points_v2(vec![batch], &series_index)
+                .expect("Failed to decode metric data points");
+
+        assert_eq!(data_points.len(), 1);
+        let mut expected = HashMap::new();
+        expected.insert("thread.id".to_string(), "7".to_string());
+        expected.insert("env".to_string(), "dev".to_string());
+        assert_eq!(data_points[0].attributes, expected);
     }
 
     #[tokio::test]

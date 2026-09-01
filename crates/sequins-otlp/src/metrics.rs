@@ -40,6 +40,17 @@ fn series_id_for(metric_id_hex: &str, attrs: &[KeyValue]) -> u64 {
     SeriesId::from_content(&name, &btree).as_u64()
 }
 
+/// Render datapoint label attributes as a JSON object string, using the same
+/// string conversion as [`series_id_for`] so the persisted column is always
+/// consistent with the series keying.
+fn attributes_json(attrs: &[KeyValue]) -> String {
+    let btree: std::collections::BTreeMap<String, String> =
+        crate::helpers::convert_resource_attributes(attrs)
+            .into_iter()
+            .collect();
+    serde_json::to_string(&btree).unwrap_or_else(|_| "{}".to_string())
+}
+
 /// Determine the metric type string from an OTLP metric's data variant.
 pub fn otlp_metric_type(metric: &OtlpMetric) -> &'static str {
     match &metric.data {
@@ -130,6 +141,8 @@ pub fn otlp_metrics_to_batch(
 /// The output schema is `series_data_point_schema()`.
 /// `series_id` is the content-addressed hash of the metric identity + datapoint
 /// attributes (see `series_id_for`), so it is node-stable and groups correctly.
+/// The `attributes` column carries the datapoint labels as a JSON object so
+/// rows stay self-describing without a series-index lookup.
 pub fn otlp_datapoints_to_batch(
     items: &[(OtlpMetric, u32, u32, String)],
 ) -> Result<RecordBatch, String> {
@@ -139,6 +152,7 @@ pub fn otlp_datapoints_to_batch(
     let mut metric_ids: Vec<String> = Vec::new();
     let mut timestamps: Vec<i64> = Vec::new();
     let mut values: Vec<f64> = Vec::new();
+    let mut attributes: Vec<String> = Vec::new();
 
     for (metric, resource_id, scope_id, _service_name) in items {
         let metric_type = otlp_metric_type(metric);
@@ -169,6 +183,7 @@ pub fn otlp_datapoints_to_batch(
             metric_ids.push(metric_id_hex.clone());
             timestamps.push(point.time_unix_nano as i64);
             values.push(value);
+            attributes.push(attributes_json(&point.attributes));
         }
     }
 
@@ -182,6 +197,7 @@ pub fn otlp_datapoints_to_batch(
         Arc::new(StringViewArray::from(metric_ids)) as ArrayRef,
         Arc::new(TimestampNanosecondArray::from(timestamps)) as ArrayRef,
         Arc::new(Float64Array::from(values)) as ArrayRef,
+        Arc::new(StringViewArray::from(attributes)) as ArrayRef,
     ];
 
     debug_assert!(
@@ -507,6 +523,66 @@ mod tests {
         let batch = otlp_datapoints_to_batch(&items).unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(batch.schema(), series_data_point_schema());
+    }
+
+    #[test]
+    fn test_otlp_datapoints_to_batch_attributes_column() {
+        use arrow::array::Array;
+        use opentelemetry_proto::tonic::common::v1::{any_value::Value as AV, AnyValue};
+
+        let metric = OtlpMetric {
+            name: "http.requests".into(),
+            data: Some(Data::Gauge(Gauge {
+                data_points: vec![
+                    NumberDataPoint {
+                        time_unix_nano: 1_000_000_000,
+                        value: Some(
+                            opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(3.0),
+                        ),
+                        attributes: vec![
+                            KeyValue {
+                                key: "method".to_string(),
+                                value: Some(AnyValue {
+                                    value: Some(AV::StringValue("GET".to_string())),
+                                }),
+                            },
+                            KeyValue {
+                                key: "retried".to_string(),
+                                value: Some(AnyValue {
+                                    value: Some(AV::BoolValue(true)),
+                                }),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    NumberDataPoint {
+                        time_unix_nano: 2_000_000_000,
+                        value: Some(
+                            opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(4.0),
+                        ),
+                        ..Default::default()
+                    },
+                ],
+            })),
+            ..Default::default()
+        };
+        let batch = otlp_datapoints_to_batch(&[(metric, 1u32, 2u32, "svc".to_string())]).unwrap();
+        assert_eq!(batch.num_rows(), 2);
+
+        let attrs = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<arrow::array::StringViewArray>()
+            .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(attrs.value(0)).expect("valid JSON in attributes column");
+        assert_eq!(parsed["method"], serde_json::json!("GET"));
+        // Values are stringified (same conversion as the series keying).
+        assert_eq!(parsed["retried"], serde_json::json!("true"));
+
+        let empty: serde_json::Value =
+            serde_json::from_str(attrs.value(1)).expect("empty attrs render as JSON object");
+        assert!(empty.as_object().unwrap().is_empty());
     }
 
     #[test]
