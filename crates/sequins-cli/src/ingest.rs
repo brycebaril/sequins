@@ -111,6 +111,16 @@ pub async fn execute(
         stats.batches_flushed, stats.entries_evicted
     );
 
+    // Durably persist the WAL buffer. The hot tier is in-memory and the WAL
+    // buffers appends (flushing every N entries), so a short-lived CLI ingest
+    // loses everything on exit unless the buffer is written out here — the
+    // next process replays the WAL into its hot tier and sees the data.
+    storage
+        .wal()
+        .flush()
+        .await
+        .context("Failed to flush WAL to disk")?;
+
     Ok(())
 }
 
