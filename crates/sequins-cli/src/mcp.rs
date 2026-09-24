@@ -56,15 +56,31 @@ pub async fn serve(args: McpArgs) -> Result<()> {
         default_target: args.target,
     };
 
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    // stdin reads block, so they run on a dedicated thread instead of a tokio
+    // worker; requests are handled one at a time in arrival order.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(Value, Framing)>>(16);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        loop {
+            let message = read_message(&mut reader);
+            let done = !matches!(message, Ok(Some(_)));
+            let forwarded = match message {
+                Ok(Some(message)) => tx.blocking_send(Ok(message)),
+                Ok(None) => break,
+                Err(e) => tx.blocking_send(Err(e)),
+            };
+            if done || forwarded.is_err() {
+                break;
+            }
+        }
+    });
 
-    while let Some(request) = read_message(&mut reader)? {
-        let response = handle_message(&state, request).await;
-        if let Some(response) = response {
-            write_message(&mut writer, &response)?;
+    let mut writer = std::io::stdout();
+    while let Some(message) = rx.recv().await {
+        let (request, framing) = message?;
+        if let Some(response) = handle_message(&state, request).await {
+            write_message(&mut writer, &response, framing)?;
         }
     }
 
@@ -599,51 +615,94 @@ fn json_schema_object_with_required(
     })
 }
 
-fn read_message<R>(reader: &mut BufReader<R>) -> Result<Option<Value>>
+/// How a message was framed on stdio; responses mirror the request framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// One JSON-RPC message per line — the MCP stdio transport.
+    NewlineDelimited,
+    /// LSP-style `Content-Length` headers, kept for older clients.
+    ContentLength,
+}
+
+fn read_message<R>(reader: &mut BufReader<R>) -> Result<Option<(Value, Framing)>>
 where
     R: Read,
 {
-    let mut content_length = None;
     let mut line = String::new();
 
-    loop {
+    // Skip blank lines, then decide the framing from the first non-empty line.
+    let first = loop {
         line.clear();
-        let bytes = reader.read_line(&mut line)?;
-        if bytes == 0 {
+        if reader.read_line(&mut line)? == 0 {
             return Ok(None);
         }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') {
+            match serde_json::from_str(trimmed) {
+                Ok(value) => return Ok(Some((value, Framing::NewlineDelimited))),
+                Err(e) => {
+                    tracing::warn!(error = %e, "skipping malformed MCP message");
+                    continue;
+                }
+            }
+        }
+        break trimmed.to_string();
+    };
 
+    let mut content_length = parse_content_length(&first)?;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
-
-        let (name, value) = trimmed
-            .split_once(':')
-            .ok_or_else(|| anyhow!("Invalid MCP header line '{}'", trimmed))?;
-        if name.eq_ignore_ascii_case("Content-Length") {
-            content_length = Some(
-                value
-                    .trim()
-                    .parse::<usize>()
-                    .context("Invalid Content-Length header")?,
-            );
+        if let Some(length) = parse_content_length(trimmed)? {
+            content_length = Some(length);
         }
     }
 
     let content_length = content_length.ok_or_else(|| anyhow!("Missing Content-Length header"))?;
     let mut body = vec![0u8; content_length];
     reader.read_exact(&mut body)?;
-    serde_json::from_slice(&body).context("Failed to parse MCP JSON body")
+    let value = serde_json::from_slice(&body).context("Failed to parse MCP JSON body")?;
+    Ok(Some((value, Framing::ContentLength)))
 }
 
-fn write_message<W>(writer: &mut W, body: &Value) -> Result<()>
+fn parse_content_length(header: &str) -> Result<Option<usize>> {
+    let (name, value) = header
+        .split_once(':')
+        .ok_or_else(|| anyhow!("Invalid MCP header line '{}'", header))?;
+    if !name.eq_ignore_ascii_case("Content-Length") {
+        return Ok(None);
+    }
+    value
+        .trim()
+        .parse::<usize>()
+        .map(Some)
+        .context("Invalid Content-Length header")
+}
+
+fn write_message<W>(writer: &mut W, body: &Value, framing: Framing) -> Result<()>
 where
     W: Write,
 {
     let encoded = serde_json::to_vec(body).context("Failed to encode MCP response")?;
-    write!(writer, "Content-Length: {}\r\n\r\n", encoded.len())?;
-    writer.write_all(&encoded)?;
+    match framing {
+        Framing::NewlineDelimited => {
+            writer.write_all(&encoded)?;
+            writer.write_all(b"\n")?;
+        }
+        Framing::ContentLength => {
+            write!(writer, "Content-Length: {}\r\n\r\n", encoded.len())?;
+            writer.write_all(&encoded)?;
+        }
+    }
     writer.flush()?;
     Ok(())
 }
@@ -651,6 +710,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_all(input: &str) -> Vec<(Value, Framing)> {
+        let mut reader = BufReader::new(input.as_bytes());
+        let mut messages = Vec::new();
+        while let Some(message) = read_message(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    #[test]
+    fn reads_newline_delimited_messages() {
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+        let messages = read_all(input);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].0["method"], "initialize");
+        assert_eq!(messages[0].1, Framing::NewlineDelimited);
+        assert_eq!(messages[1].0["method"], "notifications/initialized");
+    }
+
+    #[test]
+    fn skips_malformed_newline_delimited_lines() {
+        let messages = read_all("{not json\n{\"id\":2,\"method\":\"ping\"}\n");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0["id"], 2);
+    }
+
+    #[test]
+    fn writes_responses_in_request_framing() {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+
+        let mut ndjson = Vec::new();
+        write_message(&mut ndjson, &body, Framing::NewlineDelimited).unwrap();
+        let ndjson = String::from_utf8(ndjson).unwrap();
+        assert!(ndjson.ends_with('\n'));
+        assert_eq!(ndjson.matches('\n').count(), 1);
+
+        let mut framed = Vec::new();
+        write_message(&mut framed, &body, Framing::ContentLength).unwrap();
+        assert!(String::from_utf8(framed)
+            .unwrap()
+            .starts_with("Content-Length: "));
+    }
 
     #[test]
     fn initialize_reports_capabilities() {
@@ -696,11 +798,17 @@ mod tests {
             std::str::from_utf8(body).unwrap()
         );
         let mut reader = BufReader::new(request.as_bytes());
-        let parsed = read_message(&mut reader).unwrap().unwrap();
+        let (parsed, framing) = read_message(&mut reader).unwrap().unwrap();
         assert_eq!(parsed["method"], Value::String("tools/list".to_string()));
+        assert_eq!(framing, Framing::ContentLength);
 
         let mut output = Vec::new();
-        write_message(&mut output, &json!({"jsonrpc":"2.0","id":1,"result":{}})).unwrap();
+        write_message(
+            &mut output,
+            &json!({"jsonrpc":"2.0","id":1,"result":{}}),
+            framing,
+        )
+        .unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.starts_with("Content-Length: "));
     }

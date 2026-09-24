@@ -235,6 +235,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .json()
+        // stdout carries command output (JSON results, MCP messages).
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();

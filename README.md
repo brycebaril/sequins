@@ -51,4 +51,5 @@ The MCP server is read-only in v1 and exposes:
 
 Each tool uses the same local-path or daemon-target semantics as the CLI,
 starts from the configured default target, and allows per-call target
-overrides when needed. Messages use `Content-Length` framing over stdio.
+overrides when needed. Messages are newline-delimited JSON over stdio (the MCP
+stdio transport); `Content-Length` framing is also accepted.
