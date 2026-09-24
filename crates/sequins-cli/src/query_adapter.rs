@@ -101,13 +101,41 @@ pub fn resolve_query_target(target: &str) -> Result<QueryTarget> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum QueryText<'a> {
+    Seql(&'a str),
+    /// Read-only SQL, for DataFusion tables SeQL does not address.
+    Sql(&'a str),
+}
+
+impl QueryText<'_> {
+    async fn run(
+        self,
+        api: &dyn QueryApi,
+    ) -> std::result::Result<sequins_traits::SeqlStream, sequins_traits::QueryError> {
+        match self {
+            QueryText::Seql(query) => api.query(query).await,
+            QueryText::Sql(sql) => api.sql(sql).await,
+        }
+    }
+}
+
 pub async fn execute_snapshot_query(query_str: &str, target: &str) -> Result<SnapshotQueryResult> {
+    execute_snapshot(QueryText::Seql(query_str), target).await
+}
+
+/// Like [`execute_snapshot_query`], but for a read-only SQL statement.
+pub async fn execute_snapshot_sql(sql: &str, target: &str) -> Result<SnapshotQueryResult> {
+    execute_snapshot(QueryText::Sql(sql), target).await
+}
+
+async fn execute_snapshot(query: QueryText<'_>, target: &str) -> Result<SnapshotQueryResult> {
     match resolve_query_target(target)? {
         QueryTarget::Remote { endpoint } => {
             let client = RemoteClient::new(&endpoint)
                 .map_err(|e| anyhow::anyhow!("Failed to connect to {}: {}", endpoint, e))?;
-            let mut stream = client
-                .query(query_str)
+            let mut stream = query
+                .run(&client)
                 .await
                 .with_context(|| format!("Failed to execute remote query against {}", endpoint))?;
             collect_snapshot_result(&mut stream).await
@@ -126,8 +154,8 @@ pub async fn execute_snapshot_query(query_str: &str, target: &str) -> Result<Sna
                     .with_context(|| format!("Failed to open local store at {}", display))?,
             );
             let backend = DataFusionBackend::new(storage);
-            let mut stream = backend
-                .query(query_str)
+            let mut stream = query
+                .run(&backend)
                 .await
                 .with_context(|| format!("Failed to execute local query against {}", display))?;
             collect_snapshot_result(&mut stream).await

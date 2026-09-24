@@ -425,6 +425,86 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn json_histograms_are_summarized_per_series() {
+        let _serial = SERVE_TESTS.lock().await;
+        let args = test_args();
+        let (http_port, query_port) = (args.http_port, args.query_port);
+        let server = RunningServer::start(args).await.expect("server starts");
+
+        let now = now_nanos();
+        let route = |r: &str| serde_json::json!([{"key": "route", "value": {"stringValue": r}}]);
+        // Shaped like OTLP/JSON exporters send it: 64-bit integers as strings
+        // and default-valued fields (flags, zeroThreshold, ...) omitted.
+        let body = serde_json::json!({"resourceMetrics": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": "hist-test"}}
+            ]},
+            "scopeMetrics": [{"scope": {"name": "t"}, "metrics": [
+                {"name": "payload_bytes", "unit": "By", "exponentialHistogram": {
+                    "aggregationTemporality": 2,
+                    "dataPoints": [{
+                        "attributes": route("/upload"),
+                        "timeUnixNano": now.to_string(),
+                        "count": "4",
+                        "sum": 80.0,
+                        "positive": {"offset": 3, "bucketCounts": ["2", "2"]}
+                    }]
+                }},
+                {"name": "latency", "unit": "ms", "histogram": {
+                    "aggregationTemporality": 2,
+                    "dataPoints": [{
+                        "attributes": route("/fast"),
+                        "timeUnixNano": now.to_string(),
+                        "count": 10,
+                        "sum": 50.0,
+                        "bucketCounts": [10, 0, 0],
+                        "explicitBounds": [10.0, 100.0]
+                    }]
+                }}
+            ]}]
+        }]});
+        let response = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{http_port}/v1/metrics"))
+            .json(&body)
+            .send()
+            .await
+            .expect("OTLP HTTP request");
+        assert!(response.status().is_success(), "{}", response.status());
+
+        let summary = crate::agent::render_metrics(crate::agent::MetricsArgs {
+            target: format!("http://127.0.0.1:{query_port}"),
+            window: "1h".to_string(),
+            service: None,
+            limit: 10,
+            bin: "30s".to_string(),
+        })
+        .await
+        .expect("metrics summary");
+        let results = serde_json::to_value(&summary.results).unwrap();
+        let metric = |name: &str| {
+            results
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == name)
+                .unwrap_or_else(|| panic!("{name} missing from {results:#}"))
+                .clone()
+        };
+
+        let payload = metric("payload_bytes");
+        assert_eq!(payload["metric_type"], "histogram");
+        assert_eq!(payload["series"][0]["attributes"]["route"], "/upload");
+        assert_eq!(payload["series"][0]["histogram"]["count"], 4);
+        assert_eq!(payload["series"][0]["histogram"]["p50"], 16.0);
+
+        let latency = metric("latency");
+        assert_eq!(latency["series"][0]["attributes"]["route"], "/fast");
+        assert_eq!(latency["series"][0]["histogram"]["mean"], 5.0);
+
+        server.shutdown().await.expect("clean shutdown");
+    }
+
     #[test]
     fn display_host_prefers_localhost_for_loopback() {
         let both = vec!["127.0.0.1".to_string(), "::1".to_string()];

@@ -3,7 +3,9 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::query_adapter::{execute_snapshot_query, SnapshotQueryResult, SnapshotTable};
+use crate::query_adapter::{
+    execute_snapshot_query, execute_snapshot_sql, SnapshotQueryResult, SnapshotTable,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ServicesArgs {
@@ -118,9 +120,16 @@ pub struct MetricSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct MetricSeries {
     attributes: BTreeMap<String, Value>,
-    latest_value: f64,
+    /// Gauges and counters; histograms report `histogram` instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_value: Option<f64>,
     latest_time_unix_nano: String,
     point_count: usize,
+    /// Histograms only: the distribution in the latest point. With cumulative
+    /// temporality (the SDK default) that is everything recorded since the
+    /// process started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    histogram: Option<HistogramSummary>,
     /// Counters only: increase between the first and last point in the
     /// window, assuming cumulative temporality (the OTel SDK default). A drop
     /// in value is treated as a counter reset to zero. Temporality is not
@@ -140,6 +149,174 @@ pub struct MetricBucket {
     /// Last value observed in the bucket.
     value: f64,
     point_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HistogramSummary {
+    count: u64,
+    sum: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean: Option<f64>,
+    /// Quantiles estimated by linear interpolation within buckets (as
+    /// Prometheus `histogram_quantile` does); values past the last finite
+    /// bound report that bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p50: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p90: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p99: Option<f64>,
+    /// Increase in `count` between the first and last point in the window,
+    /// with the same cumulative-temporality assumption and reset handling as
+    /// counter `observed_increase`.
+    observed_count_increase: f64,
+}
+
+/// Bucket layout of one histogram point.
+#[derive(Debug, Clone, PartialEq)]
+enum Distribution {
+    Explicit {
+        bounds: Vec<f64>,
+        counts: Vec<u64>,
+    },
+    Exponential {
+        scale: i32,
+        zero_count: u64,
+        positive_offset: i32,
+        positive: Vec<u64>,
+        negative_offset: i32,
+        negative: Vec<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct HistogramPoint {
+    count: u64,
+    sum: f64,
+    distribution: Distribution,
+}
+
+impl Distribution {
+    /// Buckets in ascending value order as (lower, upper, count).
+    fn ordered_buckets(&self) -> Vec<(f64, f64, u64)> {
+        match self {
+            Distribution::Explicit { bounds, counts } => counts
+                .iter()
+                .enumerate()
+                .map(|(i, &count)| {
+                    let upper = bounds.get(i).copied().unwrap_or(f64::INFINITY);
+                    let lower = match i {
+                        // Prometheus convention: the first bucket starts at 0
+                        // unless its bound is negative.
+                        0 => upper.min(0.0),
+                        _ => bounds.get(i - 1).copied().unwrap_or(f64::NEG_INFINITY),
+                    };
+                    (lower, upper, count)
+                })
+                .collect(),
+            Distribution::Exponential {
+                scale,
+                zero_count,
+                positive_offset,
+                positive,
+                negative_offset,
+                negative,
+            } => {
+                // Bucket index k covers (base^k, base^(k+1)].
+                let base = 2f64.powf(2f64.powi(-*scale));
+                let bound = |k: i64| base.powf(k as f64);
+                let mut buckets = Vec::with_capacity(positive.len() + negative.len() + 1);
+                for (i, &count) in negative.iter().enumerate().rev() {
+                    let k = *negative_offset as i64 + i as i64;
+                    buckets.push((-bound(k + 1), -bound(k), count));
+                }
+                buckets.push((0.0, 0.0, *zero_count));
+                for (i, &count) in positive.iter().enumerate() {
+                    let k = *positive_offset as i64 + i as i64;
+                    buckets.push((bound(k), bound(k + 1), count));
+                }
+                buckets
+            }
+        }
+    }
+
+    fn quantile(&self, q: f64) -> Option<f64> {
+        let buckets = self.ordered_buckets();
+        let total: u64 = buckets.iter().map(|(_, _, count)| count).sum();
+        if total == 0 {
+            return None;
+        }
+        let rank = q * total as f64;
+        let mut seen = 0.0;
+        for (lower, upper, count) in buckets {
+            if count == 0 {
+                continue;
+            }
+            let next = seen + count as f64;
+            if next >= rank {
+                if upper.is_infinite() {
+                    return Some(lower);
+                }
+                let fraction = (rank - seen) / count as f64;
+                return Some(lower + (upper - lower) * fraction);
+            }
+            seen = next;
+        }
+        None
+    }
+}
+
+impl HistogramPoint {
+    fn summarize(&self, observed_count_increase: f64) -> HistogramSummary {
+        HistogramSummary {
+            count: self.count,
+            sum: self.sum,
+            mean: (self.count > 0).then(|| self.sum / self.count as f64),
+            p50: self.distribution.quantile(0.5),
+            p90: self.distribution.quantile(0.9),
+            p99: self.distribution.quantile(0.99),
+            observed_count_increase,
+        }
+    }
+}
+
+fn u64_list(row: &Map<String, Value>, key: &str) -> Vec<u64> {
+    match row.get(key) {
+        Some(Value::Array(items)) => items.iter().filter_map(value_to_u64).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn f64_list(row: &Map<String, Value>, key: &str) -> Vec<f64> {
+    match row.get(key) {
+        Some(Value::Array(items)) => items.iter().filter_map(value_to_f64).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parse an explicit (`histograms`) or exponential (`exp_histogram_data_points`)
+/// row; exponential rows are recognized by their `scale` column.
+fn histogram_point(row: &Map<String, Value>) -> HistogramPoint {
+    let distribution = if row.contains_key("scale") {
+        Distribution::Exponential {
+            scale: i64_field(row, "scale").unwrap_or(0) as i32,
+            zero_count: u64_field(row, "zero_count").unwrap_or(0),
+            positive_offset: i64_field(row, "positive_offset").unwrap_or(0) as i32,
+            positive: u64_list(row, "positive_counts"),
+            negative_offset: i64_field(row, "negative_offset").unwrap_or(0) as i32,
+            negative: u64_list(row, "negative_counts"),
+        }
+    } else {
+        Distribution::Explicit {
+            bounds: f64_list(row, "explicit_bounds"),
+            counts: u64_list(row, "bucket_counts"),
+        }
+    };
+    HistogramPoint {
+        count: u64_field(row, "count").unwrap_or(0),
+        sum: f64_field(row, "sum").unwrap_or(0.0),
+        distribution,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -622,17 +799,50 @@ async fn load_metric_summaries(
     let mut warnings = catalog_snapshot.warnings;
     warnings.extend(datapoints_snapshot.warnings);
 
+    // Explicit and exponential histograms share metric_type "histogram"; look
+    // in both tables.
+    let histogram_ids = metric_rows
+        .iter()
+        .filter(|row| string_field(row, "metric_type").as_deref() == Some("histogram"))
+        .filter_map(|row| string_field(row, "metric_id"))
+        .collect::<Vec<_>>();
+    let mut histogram_rows = Vec::new();
+    let mut histogram_queries = Value::Null;
+    let mut histogram_stats = Value::Null;
+    if !histogram_ids.is_empty() {
+        let explicit_query = histograms_query(window, &histogram_ids);
+        let explicit = execute_snapshot_query(&explicit_query, target).await?;
+        let exponential_sql =
+            exp_histograms_sql(parse_duration_nanos(window, "window")?, &histogram_ids);
+        let exponential = execute_snapshot_sql(&exponential_sql, target).await?;
+
+        histogram_queries =
+            json!({ "explicit": explicit_query, "exponential_sql": exponential_sql });
+        histogram_stats = json!({ "explicit": explicit.stats, "exponential": exponential.stats });
+        warnings.extend(explicit.warnings);
+        warnings.extend(exponential.warnings);
+        histogram_rows.extend(explicit.primary.rows);
+        histogram_rows.extend(exponential.primary.rows);
+    }
+
     Ok(SummaryBundle {
         query: json!({
             "catalog": catalog_query,
             "datapoints": datapoints_query,
+            "histograms": histogram_queries,
             "bin": bin,
         }),
-        results: build_metric_summaries(&metric_rows, &datapoints_snapshot.primary.rows, bin_ns),
+        results: build_metric_summaries(
+            &metric_rows,
+            &datapoints_snapshot.primary.rows,
+            &histogram_rows,
+            bin_ns,
+        ),
         warnings,
         stats: json!({
             "catalog": catalog_snapshot.stats,
             "datapoints": datapoints_snapshot.stats,
+            "histograms": histogram_stats,
         }),
     })
 }
@@ -655,15 +865,51 @@ fn dedupe_metric_rows(rows: &[Map<String, Value>], limit: usize) -> Vec<Map<Stri
     deduped
 }
 
-/// Parse a SeQL duration (`30s`, `5m`, …) into nanoseconds.
-fn parse_bin_nanos(bin: &str) -> Result<i64> {
-    let duration: sequins_traits::Duration = serde_json::from_value(Value::String(bin.to_string()))
-        .map_err(|e| anyhow::anyhow!("Invalid bin '{bin}': {e}"))?;
+/// Parse a SeQL duration (`30s`, `5m`, …) into nanoseconds; `what` names the
+/// option in errors.
+fn parse_duration_nanos(text: &str, what: &str) -> Result<i64> {
+    let duration: sequins_traits::Duration =
+        serde_json::from_value(Value::String(text.to_string()))
+            .map_err(|e| anyhow::anyhow!("Invalid {what} '{text}': {e}"))?;
     let nanos = duration.as_nanos();
     if nanos <= 0 {
-        anyhow::bail!("Invalid bin '{bin}': must be greater than zero");
+        anyhow::bail!("Invalid {what} '{text}': must be greater than zero");
     }
     Ok(nanos)
+}
+
+fn parse_bin_nanos(bin: &str) -> Result<i64> {
+    parse_duration_nanos(bin, "bin")
+}
+
+/// Exponential histograms have no SeQL signal, so they are read with SQL from
+/// the `exp_histogram_data_points` table.
+fn exp_histograms_sql(window_ns: i64, metric_ids: &[String]) -> String {
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let escaped = metric_ids
+        .iter()
+        .map(|metric_id| format!("'{}'", escape_seql_string(metric_id)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT metric_id, time_unix_nano, count, sum, scale, zero_count, positive_offset, \
+         positive_counts, negative_offset, negative_counts, attributes \
+         FROM exp_histogram_data_points \
+         WHERE metric_id IN ({escaped}) AND time_unix_nano >= to_timestamp_nanos({})",
+        now_ns - window_ns
+    )
+}
+
+fn histograms_query(window: &str, metric_ids: &[String]) -> String {
+    let escaped = metric_ids
+        .iter()
+        .map(|metric_id| format!("'{}'", escape_seql_string(metric_id)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("histograms last {window} | where metric_id in [{escaped}] | sort time_unix_nano desc")
 }
 
 /// A datapoint's attribute set, from the JSON `attributes` column.
@@ -686,8 +932,10 @@ struct SeriesAccumulator {
     point_count: usize,
     /// bucket start → (timestamp of last point, its value, point count)
     buckets: BTreeMap<i64, (i64, f64, usize)>,
-    /// (timestamp, value) pairs, for counter increases
+    /// (timestamp, value) pairs, for counter increases; histogram counts
     points: Vec<(i64, f64)>,
+    /// Histograms: the most recent point
+    latest_histogram: Option<(i64, HistogramPoint)>,
 }
 
 /// Reset-aware increase across time-ordered cumulative counter values: a
@@ -730,15 +978,37 @@ impl SeriesAccumulator {
         }
     }
 
+    fn add_histogram(&mut self, timestamp: i64, point: HistogramPoint) {
+        self.point_count += 1;
+        self.points.push((timestamp, point.count as f64));
+        let newer = match &self.latest_histogram {
+            Some((latest, _)) => timestamp >= *latest,
+            None => true,
+        };
+        if newer {
+            // `latest` drives recency ordering across series.
+            self.latest = Some((timestamp, point.count as f64));
+            self.latest_histogram = Some((timestamp, point));
+        }
+    }
+
     fn finish(mut self, bucketed: bool, counter: bool) -> MetricSeries {
         let (latest_time, latest_value) = self.latest.unwrap_or((0, 0.0));
+        let histogram = self
+            .latest_histogram
+            .take()
+            .map(|(_, point)| point.summarize(observed_increase(&mut self.points)));
+        let is_histogram = histogram.is_some();
         MetricSeries {
             attributes: self.attributes,
-            latest_value,
+            latest_value: (!is_histogram).then_some(latest_value),
             latest_time_unix_nano: latest_time.to_string(),
             point_count: self.point_count,
-            observed_increase: counter.then(|| observed_increase(&mut self.points)),
-            buckets: bucketed.then(|| {
+            histogram,
+            observed_increase: (counter && !is_histogram)
+                .then(|| observed_increase(&mut self.points)),
+            // Time buckets are reported for gauges and counters only.
+            buckets: (bucketed && !is_histogram).then(|| {
                 self.buckets
                     .into_iter()
                     .map(|(start, (_, value, point_count))| MetricBucket {
@@ -752,25 +1022,19 @@ impl SeriesAccumulator {
     }
 }
 
-fn build_metric_summaries(
-    metric_rows: &[Map<String, Value>],
-    datapoint_rows: &[Map<String, Value>],
-    bin_ns: Option<i64>,
-) -> Vec<MetricSummary> {
-    // metric_id → canonical attribute key → series
-    let mut series_by_metric: HashMap<String, BTreeMap<String, SeriesAccumulator>> = HashMap::new();
+/// metric_id → canonical attribute key → series
+type SeriesByMetric = HashMap<String, BTreeMap<String, SeriesAccumulator>>;
 
-    for row in datapoint_rows {
-        let metric_id = string_field(row, "metric_id").unwrap_or_default();
-        if metric_id.is_empty() {
-            continue;
-        }
-        let timestamp = i64_field(row, "time_unix_nano").unwrap_or(0);
-        let value = f64_field(row, "value").unwrap_or(0.0);
-        let attributes = datapoint_attributes(row);
-        // BTreeMap serializes with sorted keys, so equal sets share a key.
-        let key = serde_json::to_string(&attributes).unwrap_or_default();
-
+/// The series a datapoint or histogram row belongs to.
+fn series_for<'a>(
+    series_by_metric: &'a mut SeriesByMetric,
+    row: &Map<String, Value>,
+) -> Option<&'a mut SeriesAccumulator> {
+    let metric_id = string_field(row, "metric_id").filter(|id| !id.is_empty())?;
+    let attributes = datapoint_attributes(row);
+    // BTreeMap serializes with sorted keys, so equal sets share a key.
+    let key = serde_json::to_string(&attributes).unwrap_or_default();
+    Some(
         series_by_metric
             .entry(metric_id)
             .or_default()
@@ -778,8 +1042,30 @@ fn build_metric_summaries(
             .or_insert_with(|| SeriesAccumulator {
                 attributes,
                 ..Default::default()
-            })
-            .add(timestamp, value, bin_ns);
+            }),
+    )
+}
+
+fn build_metric_summaries(
+    metric_rows: &[Map<String, Value>],
+    datapoint_rows: &[Map<String, Value>],
+    histogram_rows: &[Map<String, Value>],
+    bin_ns: Option<i64>,
+) -> Vec<MetricSummary> {
+    let mut series_by_metric = SeriesByMetric::new();
+
+    for row in datapoint_rows {
+        let timestamp = i64_field(row, "time_unix_nano").unwrap_or(0);
+        let value = f64_field(row, "value").unwrap_or(0.0);
+        if let Some(series) = series_for(&mut series_by_metric, row) {
+            series.add(timestamp, value, bin_ns);
+        }
+    }
+    for row in histogram_rows {
+        let timestamp = i64_field(row, "time_unix_nano").unwrap_or(0);
+        if let Some(series) = series_for(&mut series_by_metric, row) {
+            series.add_histogram(timestamp, histogram_point(row));
+        }
     }
 
     metric_rows
@@ -890,7 +1176,6 @@ fn metrics_catalog_query(window: &str, service: Option<&str>, limit: usize) -> S
             escape_seql_string(service)
         ));
     }
-    parts.push("where metric_type != 'histogram'".to_string());
     parts.push("sort service_name asc".to_string());
     parts.push("sort name asc".to_string());
     parts.push(format!("take {}", limit));
@@ -1251,7 +1536,7 @@ mod tests {
             point("m", 150, 1.0, r#"{"status":"failed"}"#),
         ];
 
-        let metrics = build_metric_summaries(&[metric_row("m")], &points, None);
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, &[], None);
         assert_eq!(metrics.len(), 1);
         let metric = &metrics[0];
         assert_eq!(metric.point_count, 3);
@@ -1261,11 +1546,11 @@ mod tests {
         // Stable attribute order: "failed" sorts before "ok".
         let failed = &metric.series[0];
         assert_eq!(failed.attributes["status"], "failed");
-        assert_eq!(failed.latest_value, 1.0);
+        assert_eq!(failed.latest_value, Some(1.0));
         assert_eq!(failed.point_count, 1);
         let ok = &metric.series[1];
         assert_eq!(ok.attributes["status"], "ok");
-        assert_eq!(ok.latest_value, 2.0);
+        assert_eq!(ok.latest_value, Some(2.0));
         assert_eq!(ok.latest_time_unix_nano, "200");
         assert_eq!(ok.point_count, 2);
         assert!(ok.buckets.is_none(), "no buckets without a bin");
@@ -1277,7 +1562,7 @@ mod tests {
             point("m", 100, 1.0, r#"{"a":"1","b":"2"}"#),
             point("m", 200, 2.0, r#"{"b":"2","a":"1"}"#),
         ];
-        let metrics = build_metric_summaries(&[metric_row("m")], &points, None);
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, &[], None);
         assert_eq!(metrics[0].series_count, 1);
         assert_eq!(metrics[0].series[0].point_count, 2);
     }
@@ -1290,7 +1575,7 @@ mod tests {
             point("m", 15, 2.0, "{}"),
             point("m", 45, 4.0, "{}"),
         ];
-        let metrics = build_metric_summaries(&[metric_row("m")], &points, Some(30));
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, &[], Some(30));
         let buckets = metrics[0].series[0].buckets.as_ref().expect("buckets");
         let summary: Vec<_> = buckets
             .iter()
@@ -1306,7 +1591,7 @@ mod tests {
         let points: Vec<_> = (0..(MAX_SERIES_PER_METRIC as i64 + 5))
             .map(|i| point("m", i, i as f64, &format!(r#"{{"id":"{i:03}"}}"#)))
             .collect();
-        let metrics = build_metric_summaries(&[metric_row("m")], &points, None);
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, &[], None);
         let metric = &metrics[0];
         assert_eq!(metric.series_count, MAX_SERIES_PER_METRIC + 5);
         assert!(metric.series_truncated);
@@ -1317,7 +1602,7 @@ mod tests {
 
     #[test]
     fn metric_without_points_has_no_series() {
-        let metrics = build_metric_summaries(&[metric_row("m")], &[], Some(30));
+        let metrics = build_metric_summaries(&[metric_row("m")], &[], &[], Some(30));
         assert_eq!(metrics[0].series_count, 0);
         assert!(metrics[0].series.is_empty());
     }
@@ -1332,7 +1617,7 @@ mod tests {
             point("m", 20, 3.0, "{}"),
             point("m", 40, 2.0, "{}"),
         ];
-        let metrics = build_metric_summaries(&[metric_row("m")], &points, None);
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, &[], None);
         // (3-1) + (5-3) + 2 (reset) + (4-2)
         assert_eq!(metrics[0].series[0].observed_increase, Some(8.0));
     }
@@ -1340,7 +1625,7 @@ mod tests {
     #[test]
     fn counter_increase_needs_two_points() {
         let metrics =
-            build_metric_summaries(&[metric_row("m")], &[point("m", 10, 7.0, "{}")], None);
+            build_metric_summaries(&[metric_row("m")], &[point("m", 10, 7.0, "{}")], &[], None);
         assert_eq!(metrics[0].series[0].observed_increase, Some(0.0));
     }
 
@@ -1352,10 +1637,143 @@ mod tests {
             Value::String("gauge".to_string()),
         );
         let points = vec![point("m", 10, 1.0, "{}"), point("m", 20, 5.0, "{}")];
-        let metrics = build_metric_summaries(&[gauge], &points, None);
+        let metrics = build_metric_summaries(&[gauge], &points, &[], None);
         assert_eq!(metrics[0].series[0].observed_increase, None);
         let json = serde_json::to_value(&metrics[0]).unwrap();
         assert!(json["series"][0].get("observed_increase").is_none());
+    }
+
+    fn histogram_metric_row(metric_id: &str) -> Map<String, Value> {
+        let mut row = metric_row(metric_id);
+        row.insert(
+            "metric_type".to_string(),
+            Value::String("histogram".to_string()),
+        );
+        row
+    }
+
+    fn explicit_row(
+        time: i64,
+        count: u64,
+        sum: f64,
+        counts: &[u64],
+        route: &str,
+    ) -> Map<String, Value> {
+        row(&[
+            ("metric_id", Value::String("h".to_string())),
+            ("time_unix_nano", Value::Number(time.into())),
+            ("count", Value::Number(count.into())),
+            ("sum", json!(sum)),
+            ("bucket_counts", json!(counts)),
+            ("explicit_bounds", json!([10.0, 100.0])),
+            (
+                "attributes",
+                Value::String(format!(r#"{{"route":"{route}"}}"#)),
+            ),
+        ])
+    }
+
+    #[test]
+    fn explicit_histogram_quantiles_interpolate_within_buckets() {
+        // 10 values in (0,10], 10 in (10,100], none above.
+        let distribution = Distribution::Explicit {
+            bounds: vec![10.0, 100.0],
+            counts: vec![10, 10, 0],
+        };
+        assert_eq!(distribution.quantile(0.25), Some(5.0));
+        assert_eq!(distribution.quantile(0.5), Some(10.0));
+        assert_eq!(distribution.quantile(0.75), Some(55.0));
+        // Mass in the +Inf bucket reports the last finite bound.
+        let overflow = Distribution::Explicit {
+            bounds: vec![10.0],
+            counts: vec![0, 4],
+        };
+        assert_eq!(overflow.quantile(0.9), Some(10.0));
+        let empty = Distribution::Explicit {
+            bounds: vec![10.0],
+            counts: vec![0, 0],
+        };
+        assert_eq!(empty.quantile(0.5), None);
+    }
+
+    #[test]
+    fn exponential_histogram_quantiles_use_power_of_two_buckets() {
+        // scale 0 → base 2; offset 3 → buckets (8,16] and (16,32].
+        let distribution = Distribution::Exponential {
+            scale: 0,
+            zero_count: 0,
+            positive_offset: 3,
+            positive: vec![2, 2],
+            negative_offset: 0,
+            negative: vec![],
+        };
+        assert_eq!(distribution.quantile(0.25), Some(12.0));
+        assert_eq!(distribution.quantile(0.5), Some(16.0));
+        assert_eq!(distribution.quantile(1.0), Some(32.0));
+
+        // Negative buckets come first, then the zero bucket.
+        let signed = Distribution::Exponential {
+            scale: 0,
+            zero_count: 2,
+            positive_offset: 0,
+            positive: vec![1],
+            negative_offset: 0,
+            negative: vec![1],
+        };
+        assert_eq!(signed.quantile(0.25), Some(-1.0)); // (-2,-1]
+        assert_eq!(signed.quantile(0.5), Some(0.0));
+        assert_eq!(signed.quantile(1.0), Some(2.0)); // (1,2]
+    }
+
+    #[test]
+    fn histogram_series_report_latest_distribution_per_attribute_set() {
+        let rows = vec![
+            explicit_row(10, 4, 20.0, &[4, 0, 0], "/fast"),
+            explicit_row(20, 10, 50.0, &[10, 0, 0], "/fast"),
+            explicit_row(20, 6, 300.0, &[0, 6, 0], "/slow"),
+        ];
+        let metrics = build_metric_summaries(&[histogram_metric_row("h")], &[], &rows, Some(30));
+        let metric = &metrics[0];
+        assert_eq!(metric.series_count, 2);
+        assert_eq!(metric.point_count, 3);
+
+        let fast = &metric.series[0];
+        assert_eq!(fast.attributes["route"], "/fast");
+        assert_eq!(fast.latest_value, None);
+        assert!(fast.buckets.is_none(), "no time buckets for histograms");
+        assert!(fast.observed_increase.is_none());
+        let summary = fast.histogram.as_ref().expect("histogram summary");
+        assert_eq!(summary.count, 10);
+        assert_eq!(summary.sum, 50.0);
+        assert_eq!(summary.mean, Some(5.0));
+        assert_eq!(summary.p50, Some(5.0));
+        assert_eq!(summary.observed_count_increase, 6.0);
+
+        let slow = metric.series[1].histogram.as_ref().unwrap();
+        assert_eq!(slow.mean, Some(50.0));
+        assert_eq!(slow.p50, Some(55.0));
+        assert_eq!(slow.observed_count_increase, 0.0);
+    }
+
+    #[test]
+    fn exponential_rows_are_recognized_by_scale() {
+        let exp = row(&[
+            ("metric_id", Value::String("h".to_string())),
+            ("time_unix_nano", Value::Number(5.into())),
+            ("count", Value::Number(4.into())),
+            ("sum", json!(80.0)),
+            ("scale", Value::Number(0.into())),
+            ("zero_count", Value::Number(0.into())),
+            ("positive_offset", Value::Number(3.into())),
+            ("positive_counts", json!([2, 2])),
+            ("negative_offset", Value::Number(0.into())),
+            ("negative_counts", json!([])),
+            ("attributes", Value::String("{}".to_string())),
+        ]);
+        let metrics = build_metric_summaries(&[histogram_metric_row("h")], &[], &[exp], None);
+        let summary = metrics[0].series[0].histogram.as_ref().unwrap();
+        assert_eq!(summary.p50, Some(16.0));
+        assert_eq!(summary.mean, Some(20.0));
     }
 
     #[test]
