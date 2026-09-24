@@ -1,0 +1,21 @@
+# Build tuning to keep Windows builds within memory.
+#
+# Full debug info made each test/binary executable ~270 MB with a ~1.5 GB PDB,
+# and cargo linked one per logical CPU at once, which exhausted RAM.
+
+[build]
+# Fewer concurrent rustc/link processes than the 20 logical CPUs; at 12 the
+# final burst of test-binary links still briefly drove free RAM under 2 GB.
+jobs = 8
+
+[target.x86_64-pc-windows-msvc]
+# Ships with the Rust toolchain; far faster and lighter than MSVC link.exe.
+linker = "rust-lld.exe"
+
+[profile.dev]
+# Line tables keep file:line in backtraces for workspace crates.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# No debug info for dependencies (DataFusion, Arrow, Vortex, ...).
+debug = false
