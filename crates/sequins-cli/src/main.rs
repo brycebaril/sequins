@@ -1,7 +1,8 @@
 //! Sequins CLI — query, ingest, and configuration operations
 //!
-//! The query-serving daemon lives in the production distribution (`sequins-pro`);
-//! this CLI provides client and local-storage utilities only.
+//! The clustered production daemon lives in `sequins-pro`; `sequins serve` is a
+//! lightweight single-process OTLP collector + query endpoint for local
+//! development.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -10,10 +11,12 @@ use std::fs;
 use std::path::PathBuf;
 
 mod agent;
+mod flight;
 mod ingest;
 mod mcp;
 mod query;
 mod query_adapter;
+mod serve;
 mod storage;
 
 #[derive(Parser, Debug)]
@@ -148,6 +151,38 @@ enum Command {
         /// Best paired with `--format jsonl` for piping.
         #[arg(short, long)]
         live: bool,
+    },
+
+    /// Run a local OTLP collector with a query endpoint for development
+    ///
+    /// Receives OTLP over gRPC and HTTP and serves queries to any
+    /// `--target http://localhost:<query-port>` command or `sequins mcp`.
+    Serve {
+        /// Persistent store directory. Omit for a temporary store that is
+        /// deleted on exit.
+        #[arg(short, long)]
+        data: Option<PathBuf>,
+
+        /// Storage configuration file (hot-tier limits, retention, ...)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Host to bind (repeatable). Defaults to both loopbacks, 127.0.0.1
+        /// and ::1; use 0.0.0.0 to accept telemetry from containers.
+        #[arg(short, long)]
+        bind: Vec<String>,
+
+        /// OTLP/gRPC port
+        #[arg(long, default_value_t = 4317)]
+        grpc_port: u16,
+
+        /// OTLP/HTTP port
+        #[arg(long, default_value_t = 4318)]
+        http_port: u16,
+
+        /// Query endpoint (Arrow Flight SQL) port
+        #[arg(long, default_value_t = 4319)]
+        query_port: u16,
     },
 
     /// Run the native Sequins MCP server over stdio
@@ -320,6 +355,25 @@ async fn main() -> Result<()> {
             format,
             live,
         } => query::execute(query_str, target, format, live).await,
+
+        Command::Serve {
+            data,
+            config,
+            bind,
+            grpc_port,
+            http_port,
+            query_port,
+        } => {
+            serve::execute(serve::ServeArgs {
+                data,
+                config,
+                bind,
+                grpc_port,
+                http_port,
+                query_port,
+            })
+            .await
+        }
 
         Command::Mcp { target } => mcp::serve(mcp::McpArgs { target }).await,
 
@@ -576,6 +630,55 @@ mod tests {
                 assert_eq!(target, "http://localhost:4319");
             }
             _ => panic!("Expected Mcp command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_serve_defaults() {
+        let cli = Cli::try_parse_from(["sequins", "serve"]).expect("serve should parse");
+        match cli.command {
+            Command::Serve {
+                data,
+                config,
+                bind,
+                grpc_port,
+                http_port,
+                query_port,
+            } => {
+                assert!(data.is_none());
+                assert!(config.is_none());
+                assert!(bind.is_empty());
+                assert_eq!((grpc_port, http_port, query_port), (4317, 4318, 4319));
+            }
+            _ => panic!("Expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_serve_options() {
+        let cli = Cli::try_parse_from([
+            "sequins",
+            "serve",
+            "--data",
+            "./otel",
+            "--bind",
+            "0.0.0.0",
+            "--query-port",
+            "5319",
+        ])
+        .expect("serve should parse");
+        match cli.command {
+            Command::Serve {
+                data,
+                bind,
+                query_port,
+                ..
+            } => {
+                assert_eq!(data, Some(PathBuf::from("./otel")));
+                assert_eq!(bind, vec!["0.0.0.0".to_string()]);
+                assert_eq!(query_port, 5319);
+            }
+            _ => panic!("Expected Serve command"),
         }
     }
 
