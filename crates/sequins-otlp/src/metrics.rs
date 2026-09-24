@@ -232,6 +232,7 @@ pub fn otlp_histograms_to_batch(
     // explicit_bounds as flat values + offsets for ListArray
     let mut bounds_offsets: Vec<i32> = vec![0];
     let mut bounds_values: Vec<f64> = Vec::new();
+    let mut attributes: Vec<String> = Vec::new();
 
     for (metric, resource_id, scope_id, _service_name) in items {
         let metric_type = otlp_metric_type(metric);
@@ -264,6 +265,8 @@ pub fn otlp_histograms_to_batch(
             let prev_bounds = *bounds_offsets.last().unwrap();
             bounds_values.extend_from_slice(&point.explicit_bounds);
             bounds_offsets.push(prev_bounds + point.explicit_bounds.len() as i32);
+
+            attributes.push(attributes_json(&point.attributes));
         }
     }
 
@@ -294,6 +297,7 @@ pub fn otlp_histograms_to_batch(
         Arc::new(Float64Array::from(sums)) as ArrayRef,
         Arc::new(bucket_counts_array) as ArrayRef,
         Arc::new(explicit_bounds_array) as ArrayRef,
+        Arc::new(StringViewArray::from(attributes)) as ArrayRef,
     ];
 
     debug_assert!(
@@ -331,6 +335,7 @@ pub fn otlp_exp_histograms_to_batch(
     let mut pos_values: Vec<u64> = Vec::new();
     let mut neg_offsets_list: Vec<i32> = vec![0];
     let mut neg_values: Vec<u64> = Vec::new();
+    let mut attributes: Vec<String> = Vec::new();
 
     for (metric, resource_id, scope_id, _service_name) in items {
         let metric_type = otlp_metric_type(metric);
@@ -379,6 +384,8 @@ pub fn otlp_exp_histograms_to_batch(
             let prev_neg = *neg_offsets_list.last().unwrap();
             neg_values.extend_from_slice(negative_counts);
             neg_offsets_list.push(prev_neg + negative_counts.len() as i32);
+
+            attributes.push(attributes_json(&point.attributes));
         }
     }
 
@@ -412,6 +419,7 @@ pub fn otlp_exp_histograms_to_batch(
         Arc::new(positive_counts_array) as ArrayRef,
         Arc::new(Int32Array::from(neg_offsets)) as ArrayRef,
         Arc::new(negative_counts_array) as ArrayRef,
+        Arc::new(StringViewArray::from(attributes)) as ArrayRef,
     ];
 
     debug_assert!(
@@ -634,5 +642,69 @@ mod tests {
         let batch = otlp_exp_histograms_to_batch(&items).unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(batch.schema(), exp_histogram_data_point_schema());
+    }
+
+    #[test]
+    fn test_histogram_batches_carry_attributes_column() {
+        use opentelemetry_proto::tonic::common::v1::{any_value::Value as AV, AnyValue};
+
+        let route = |value: &str| {
+            vec![KeyValue {
+                key: "route".to_string(),
+                value: Some(AnyValue {
+                    value: Some(AV::StringValue(value.to_string())),
+                }),
+            }]
+        };
+        let attributes_at = |batch: &RecordBatch, row: usize| -> serde_json::Value {
+            let column = batch
+                .column_by_name("attributes")
+                .expect("attributes column")
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .expect("Utf8View attributes");
+            serde_json::from_str(column.value(row)).expect("attributes are JSON")
+        };
+
+        let explicit = OtlpMetric {
+            name: "latency".to_string(),
+            data: Some(Data::Histogram(Histogram {
+                data_points: vec![HistogramDataPoint {
+                    attributes: route("/fast"),
+                    time_unix_nano: 1_000_000_000,
+                    count: 1,
+                    bucket_counts: vec![1, 0],
+                    explicit_bounds: vec![10.0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let batch = otlp_histograms_to_batch(&[(explicit, 1, 2, "svc".to_string())]).unwrap();
+        assert_eq!(
+            attributes_at(&batch, 0),
+            serde_json::json!({"route": "/fast"})
+        );
+
+        let exponential = OtlpMetric {
+            name: "payload".to_string(),
+            data: Some(Data::ExponentialHistogram(ExponentialHistogram {
+                data_points: vec![ExponentialHistogramDataPoint {
+                    attributes: route("/slow"),
+                    time_unix_nano: 1_000_000_000,
+                    count: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let batch =
+            otlp_exp_histograms_to_batch(&[(exponential, 1, 2, "svc".to_string())]).unwrap();
+        assert_eq!(
+            attributes_at(&batch, 0),
+            serde_json::json!({"route": "/slow"})
+        );
     }
 }

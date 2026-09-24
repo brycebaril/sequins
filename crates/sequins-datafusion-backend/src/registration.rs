@@ -321,7 +321,9 @@ async fn build_cold_provider(
         _ => None, // Panic or error → treat as empty cold tier
     };
 
-    // Compatible means every declared field name appears in the cold-tier files.
+    // Compatible means every declared non-nullable field appears in the
+    // cold-tier files. A nullable column added later (e.g. histogram
+    // `attributes`) reads as null for files written before it existed.
     let cold_schema_compatible = match &inferred_schema {
         None => true,
         Some(cold_schema) if cold_schema.fields().is_empty() => true,
@@ -334,7 +336,7 @@ async fn build_cold_provider(
             schema
                 .fields()
                 .iter()
-                .all(|f| cold_names.contains(f.name().as_str()))
+                .all(|f| f.is_nullable() || cold_names.contains(f.name().as_str()))
         }
     };
 

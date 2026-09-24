@@ -205,7 +205,8 @@ impl ColdTier {
 
         // Step 1: Resolve/create series IDs for all data points
         let mut series_index = self.series_index.write().await;
-        let mut series_histograms: Vec<(SeriesId, HistogramDataPoint)> =
+        // (series_id, data point, attributes_json)
+        let mut series_histograms: Vec<(SeriesId, HistogramDataPoint, String)> =
             Vec::with_capacity(data_points.len());
 
         // Use metric_id as the metric name (derive from first data point if available)
@@ -218,29 +219,38 @@ impl ColdTier {
         for dp in data_points {
             // Convert attributes to BTreeMap for consistent ordering
             let attrs: BTreeMap<String, String> = dp.attributes.clone().into_iter().collect();
+            let attributes_json =
+                serde_json::to_string(&attrs).unwrap_or_else(|_| "{}".to_string());
             let series_id = series_index.register(&metric_name, attrs);
-            series_histograms.push((series_id, dp));
+            series_histograms.push((series_id, dp, attributes_json));
         }
         drop(series_index); // Release write lock
 
         // Step 2: Sort by series_id for optimal storage locality
-        series_histograms.sort_by_key(|(series_id, _)| *series_id);
+        series_histograms.sort_by_key(|(series_id, _, _)| *series_id);
 
         // Step 3: Build arrays matching histogram_series_data_point_schema()
         let series_ids: Vec<u64> = series_histograms
             .iter()
-            .map(|(id, _)| id.as_u64())
+            .map(|(id, _, _)| id.as_u64())
             .collect();
         let metric_id_hexes: Vec<String> = series_histograms
             .iter()
-            .map(|(_, dp)| dp.metric_id.to_hex())
+            .map(|(_, dp, _)| dp.metric_id.to_hex())
             .collect();
         let timestamps: Vec<i64> = series_histograms
             .iter()
-            .map(|(_, dp)| dp.timestamp.as_nanos())
+            .map(|(_, dp, _)| dp.timestamp.as_nanos())
             .collect();
-        let counts: Vec<u64> = series_histograms.iter().map(|(_, dp)| dp.count).collect();
-        let sums: Vec<f64> = series_histograms.iter().map(|(_, dp)| dp.sum).collect();
+        let counts: Vec<u64> = series_histograms
+            .iter()
+            .map(|(_, dp, _)| dp.count)
+            .collect();
+        let sums: Vec<f64> = series_histograms.iter().map(|(_, dp, _)| dp.sum).collect();
+        let attributes_json: Vec<&str> = series_histograms
+            .iter()
+            .map(|(_, _, attrs)| attrs.as_str())
+            .collect();
 
         use arrow::buffer::OffsetBuffer;
 
@@ -249,7 +259,7 @@ impl ColdTier {
         let mut bounds_values: Vec<f64> = Vec::new();
         let mut bounds_offsets = vec![0i32];
 
-        for (_, dp) in &series_histograms {
+        for (_, dp, _) in &series_histograms {
             bucket_counts_values.extend_from_slice(&dp.bucket_counts);
             bucket_counts_offsets
                 .push(bucket_counts_offsets.last().unwrap() + dp.bucket_counts.len() as i32);
@@ -282,6 +292,7 @@ impl ColdTier {
             StdArc::new(Float64Array::from(sums)) as ArrayRef,
             StdArc::new(bucket_counts_array) as ArrayRef,
             StdArc::new(explicit_bounds_array) as ArrayRef,
+            StdArc::new(StringViewArray::from(attributes_json)) as ArrayRef,
         ];
 
         let batch = RecordBatch::try_new(schema.clone(), arrays)
@@ -365,8 +376,13 @@ impl ColdTier {
         let mut positive_offsets_list = vec![0i32];
         let mut all_negative_counts: Vec<u64> = Vec::new();
         let mut negative_offsets_list = vec![0i32];
+        let mut attributes_json: Vec<String> = Vec::with_capacity(num_rows);
 
         for dp in data_points {
+            let attrs: std::collections::BTreeMap<&String, &String> =
+                dp.attributes.iter().collect();
+            attributes_json
+                .push(serde_json::to_string(&attrs).unwrap_or_else(|_| "{}".to_string()));
             series_ids.push(0u64);
             metric_ids.push(dp.metric_id.to_hex());
             timestamps.push(dp.timestamp.as_nanos());
@@ -410,6 +426,7 @@ impl ColdTier {
             Arc::new(positive_counts_list) as ArrayRef,
             Arc::new(Int32Array::from(negative_offsets)) as ArrayRef,
             Arc::new(negative_counts_list) as ArrayRef,
+            Arc::new(StringViewArray::from(attributes_json)) as ArrayRef,
         ];
 
         RecordBatch::try_new(schema, arrays).map_err(Error::Arrow)

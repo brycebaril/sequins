@@ -287,6 +287,9 @@ pub fn histogram_series_data_point_schema() -> Arc<Schema> {
             DataType::List(Arc::new(Field::new("item", DataType::Float64, false))),
             false,
         ),
+        // Datapoint labels as a JSON object. Nullable: files written before
+        // this column existed read it as null.
+        Field::new("attributes", DataType::Utf8View, true),
     ]))
 }
 
@@ -320,6 +323,9 @@ pub fn exp_histogram_data_point_schema() -> Arc<Schema> {
             DataType::List(Arc::new(Field::new("item", DataType::UInt64, false))),
             false,
         ),
+        // Datapoint labels as a JSON object. Nullable: files written before
+        // this column existed read it as null.
+        Field::new("attributes", DataType::Utf8View, true),
     ]))
 }
 
@@ -789,9 +795,22 @@ mod tests {
     }
 
     #[test]
+    fn test_histogram_schemas_carry_nullable_attributes_last() {
+        for schema in [
+            histogram_series_data_point_schema(),
+            exp_histogram_data_point_schema(),
+        ] {
+            let last = schema.fields().last().unwrap();
+            assert_eq!(last.name(), "attributes");
+            assert_eq!(last.data_type(), &DataType::Utf8View);
+            assert!(last.is_nullable(), "older files lack the column");
+        }
+    }
+
+    #[test]
     fn test_exp_histogram_schema_fields() {
         let schema = exp_histogram_data_point_schema();
-        assert_eq!(schema.fields().len(), 11);
+        assert_eq!(schema.fields().len(), 12);
 
         let scale_field = schema.field_with_name("scale").unwrap();
         assert_eq!(scale_field.data_type(), &DataType::Int32);
