@@ -121,6 +121,13 @@ pub struct MetricSeries {
     latest_value: f64,
     latest_time_unix_nano: String,
     point_count: usize,
+    /// Counters only: increase between the first and last point in the
+    /// window, assuming cumulative temporality (the OTel SDK default). A drop
+    /// in value is treated as a counter reset to zero. Temporality is not
+    /// stored, so this is wrong for delta-temporality exporters, and it
+    /// cannot see increments made before the first point in the window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_increase: Option<f64>,
     /// Oldest first; only buckets containing points. Omitted when the caller
     /// did not ask for bucketing (overview).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -679,11 +686,32 @@ struct SeriesAccumulator {
     point_count: usize,
     /// bucket start → (timestamp of last point, its value, point count)
     buckets: BTreeMap<i64, (i64, f64, usize)>,
+    /// (timestamp, value) pairs, for counter increases
+    points: Vec<(i64, f64)>,
+}
+
+/// Reset-aware increase across time-ordered cumulative counter values: a
+/// drop means the counter restarted from zero, so the new value counts in
+/// full (Prometheus `increase` semantics, without extrapolation).
+fn observed_increase(points: &mut [(i64, f64)]) -> f64 {
+    points.sort_by_key(|(timestamp, _)| *timestamp);
+    points
+        .windows(2)
+        .map(|pair| {
+            let (previous, current) = (pair[0].1, pair[1].1);
+            if current >= previous {
+                current - previous
+            } else {
+                current
+            }
+        })
+        .sum()
 }
 
 impl SeriesAccumulator {
     fn add(&mut self, timestamp: i64, value: f64, bin_ns: Option<i64>) {
         self.point_count += 1;
+        self.points.push((timestamp, value));
         let newer = match self.latest {
             Some((latest, _)) => timestamp >= latest,
             None => true,
@@ -702,13 +730,14 @@ impl SeriesAccumulator {
         }
     }
 
-    fn finish(self, bucketed: bool) -> MetricSeries {
+    fn finish(mut self, bucketed: bool, counter: bool) -> MetricSeries {
         let (latest_time, latest_value) = self.latest.unwrap_or((0, 0.0));
         MetricSeries {
             attributes: self.attributes,
             latest_value,
             latest_time_unix_nano: latest_time.to_string(),
             point_count: self.point_count,
+            observed_increase: counter.then(|| observed_increase(&mut self.points)),
             buckets: bucketed.then(|| {
                 self.buckets
                     .into_iter()
@@ -772,19 +801,22 @@ fn build_metric_summaries(
             series.truncate(MAX_SERIES_PER_METRIC);
             series.sort_by(|(a_key, _), (b_key, _)| a_key.cmp(b_key));
 
+            // Monotonic OTLP sums are stored as "counter".
+            let metric_type = string_field(row, "metric_type").unwrap_or_default();
+            let counter = metric_type == "counter";
             MetricSummary {
                 metric_id,
                 name: string_field(row, "name").unwrap_or_default(),
                 description: string_field(row, "description").unwrap_or_default(),
                 unit: string_field(row, "unit").unwrap_or_default(),
-                metric_type: string_field(row, "metric_type").unwrap_or_default(),
+                metric_type,
                 service_name: string_field(row, "service_name").unwrap_or_default(),
                 point_count,
                 series_count,
                 series_truncated: series_count > MAX_SERIES_PER_METRIC,
                 series: series
                     .into_iter()
-                    .map(|(_, series)| series.finish(bin_ns.is_some()))
+                    .map(|(_, series)| series.finish(bin_ns.is_some(), counter))
                     .collect(),
             }
         })
@@ -1288,6 +1320,42 @@ mod tests {
         let metrics = build_metric_summaries(&[metric_row("m")], &[], Some(30));
         assert_eq!(metrics[0].series_count, 0);
         assert!(metrics[0].series.is_empty());
+    }
+
+    #[test]
+    fn counter_increase_is_reset_aware_and_time_ordered() {
+        // Out of order on purpose; in time order: 1, 3, 5, reset to 2, 4.
+        let points = vec![
+            point("m", 30, 5.0, "{}"),
+            point("m", 10, 1.0, "{}"),
+            point("m", 50, 4.0, "{}"),
+            point("m", 20, 3.0, "{}"),
+            point("m", 40, 2.0, "{}"),
+        ];
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, None);
+        // (3-1) + (5-3) + 2 (reset) + (4-2)
+        assert_eq!(metrics[0].series[0].observed_increase, Some(8.0));
+    }
+
+    #[test]
+    fn counter_increase_needs_two_points() {
+        let metrics =
+            build_metric_summaries(&[metric_row("m")], &[point("m", 10, 7.0, "{}")], None);
+        assert_eq!(metrics[0].series[0].observed_increase, Some(0.0));
+    }
+
+    #[test]
+    fn gauges_have_no_increase() {
+        let mut gauge = metric_row("m");
+        gauge.insert(
+            "metric_type".to_string(),
+            Value::String("gauge".to_string()),
+        );
+        let points = vec![point("m", 10, 1.0, "{}"), point("m", 20, 5.0, "{}")];
+        let metrics = build_metric_summaries(&[gauge], &points, None);
+        assert_eq!(metrics[0].series[0].observed_increase, None);
+        let json = serde_json::to_value(&metrics[0]).unwrap();
+        assert!(json["series"][0].get("observed_increase").is_none());
     }
 
     #[test]

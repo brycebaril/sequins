@@ -430,7 +430,7 @@ fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "metrics",
-            description: "Summarize recent metrics per attribute set (series): latest value, point count, and values bucketed over time.",
+            description: "Summarize recent metrics per attribute set (series): latest value, point count, and values bucketed over time. Counters also report observed_increase between the first and last point in the window, assuming cumulative temporality (the SDK default) and treating drops as resets.",
             input_schema: json_schema_object(&[
                 optional_string_property("target", "Override the default Sequins target."),
                 optional_string_property("window", "Sliding window such as 15m."),
