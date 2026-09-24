@@ -253,16 +253,22 @@ async fn bind_host(
         }));
         wait_ready(rx).await?;
 
+        // Served here rather than via OtlpServer::serve_http_only so the
+        // OTLP/JSON metrics workaround can wrap the router.
         let http_addr = socket_addr(host, args.http_port);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let server = OtlpServer::new(storage.clone());
-        let addr = http_addr.clone();
+        let listener = tokio::net::TcpListener::bind(&http_addr)
+            .await
+            .with_context(|| format!("Failed to bind OTLP HTTP to {http_addr}"))?;
+        let router = OtlpServer::new(storage.clone())
+            .router()
+            .layer(axum::middleware::from_fn(
+                crate::otlp_json_fix::normalize_metrics_json,
+            ));
         tasks.push(tokio::spawn(async move {
-            if let Err(e) = server.serve_http_only(&addr, tx).await {
-                tracing::error!(addr = %addr, error = %e, "OTLP HTTP server exited");
+            if let Err(e) = axum::serve(listener, router).await {
+                tracing::error!(addr = %http_addr, error = %e, "OTLP HTTP server exited");
             }
         }));
-        wait_ready(rx).await?;
 
         let query_addr = socket_addr(host, args.query_port);
         let listener = tokio::net::TcpListener::bind(&query_addr)
@@ -308,22 +314,23 @@ mod tests {
     use super::*;
     use crate::query_adapter::execute_snapshot_query;
 
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
+    /// Serializes server tests: ports are reserved then released before the
+    /// server binds them, so concurrent tests could otherwise collide.
+    static SERVE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn test_args() -> ServeArgs {
+        // Hold all three listeners at once so the ports are distinct.
+        let listeners: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let port = |i: usize| listeners[i].local_addr().unwrap().port();
         ServeArgs {
             data: None,
             config: None,
             bind: vec!["127.0.0.1".to_string()],
-            grpc_port: free_port(),
-            http_port: free_port(),
-            query_port: free_port(),
+            grpc_port: port(0),
+            http_port: port(1),
+            query_port: port(2),
         }
     }
 
@@ -336,6 +343,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn otlp_http_ingest_is_queryable_through_query_endpoint() {
+        let _serial = SERVE_TESTS.lock().await;
         let args = test_args();
         let (http_port, query_port) = (args.http_port, args.query_port);
         let server = RunningServer::start(args).await.expect("server starts");
@@ -388,6 +396,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn sql_statements_are_served() {
+        let _serial = SERVE_TESTS.lock().await;
         let args = test_args();
         let query_port = args.query_port;
         let server = RunningServer::start(args).await.expect("server starts");
@@ -402,6 +411,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn port_conflict_is_reported() {
+        let _serial = SERVE_TESTS.lock().await;
         let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut args = test_args();
         args.grpc_port = blocker.local_addr().unwrap().port();

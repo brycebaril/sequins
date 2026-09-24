@@ -6070,6 +6070,7 @@ dependencies = [
  "anyhow",
  "arrow",
  "arrow-flight",
+ "axum 0.7.9",
  "clap 4.6.1",
  "futures",
  "opentelemetry-proto",

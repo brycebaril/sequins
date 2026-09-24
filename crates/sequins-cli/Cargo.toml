@@ -22,8 +22,9 @@ sequins-client             = { workspace = true }
 sequins-traits             = { workspace = true }
 sequins-server             = { workspace = true }
 
-# Local query endpoint for `sequins serve`
+# Local query endpoint and OTLP HTTP for `sequins serve`
 arrow-flight = { workspace = true }
+axum         = { workspace = true }
 tempfile     = { workspace = true }
 
 # OTLP proto types

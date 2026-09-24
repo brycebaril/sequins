@@ -14,6 +14,7 @@ mod agent;
 mod flight;
 mod ingest;
 mod mcp;
+mod otlp_json_fix;
 mod query;
 mod query_adapter;
 mod serve;
