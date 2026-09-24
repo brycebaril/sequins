@@ -268,12 +268,17 @@ pub(super) async fn register_cold_object_store(
 /// carries its scheme (`file://`, `s3://`, …); a bare local path is turned into a
 /// `file://` URL. Previously this always prepended `file://`, which produced an
 /// invalid `file://s3://…` URL for cloud backends.
+///
+/// The trailing slash marks the URL as a directory. Without it DataFusion first
+/// tries to open the path as a single file; on Windows opening a directory
+/// fails with "Access is denied" rather than "not found", so every cold query
+/// failed once the directory existed.
 fn cold_listing_url(uri: &str, cold_path: &str) -> String {
     let base = uri.trim_end_matches('/');
     if base.contains("://") {
-        format!("{base}/{cold_path}")
+        format!("{base}/{cold_path}/")
     } else {
-        format!("file://{base}/{cold_path}")
+        format!("file://{base}/{cold_path}/")
     }
 }
 
@@ -358,6 +363,22 @@ async fn build_cold_provider(
 mod tests {
     use super::*;
     use sequins_storage::test_fixtures::TestStorageBuilder;
+
+    #[test]
+    fn cold_listing_urls_are_directories() {
+        assert_eq!(
+            cold_listing_url("file://C:/data/", "metrics/histograms"),
+            "file://C:/data/metrics/histograms/"
+        );
+        assert_eq!(
+            cold_listing_url("/var/sequins", "spans"),
+            "file:///var/sequins/spans/"
+        );
+        assert_eq!(
+            cold_listing_url("s3://bucket/prefix", "logs"),
+            "s3://bucket/prefix/logs/"
+        );
+    }
 
     #[tokio::test]
     async fn test_register_span_table_provider() {
