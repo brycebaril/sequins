@@ -190,7 +190,6 @@ async fn tools_call_result(state: &McpState, params: &Value) -> Result<Value> {
                 trace_limit: usize_arg_with_default(&arguments, "trace_limit", 50)?,
                 log_limit: usize_arg_with_default(&arguments, "log_limit", 50)?,
                 metric_limit: usize_arg_with_default(&arguments, "metric_limit", 50)?,
-                bin: string_arg_with_default(&arguments, "bin", "30s"),
             };
             serde_json::to_value(agent::render_overview(args).await?)?
         }
@@ -292,7 +291,6 @@ async fn resources_read_result(state: &McpState, params: &Value) -> Result<Value
                 trace_limit: 25,
                 log_limit: 25,
                 metric_limit: 25,
-                bin: "30s".to_string(),
             })
             .await?,
         )?,
@@ -400,7 +398,6 @@ fn tool_definitions() -> Vec<ToolDef> {
                 optional_integer_property("trace_limit", "Maximum trace rows to inspect."),
                 optional_integer_property("log_limit", "Maximum log rows to inspect."),
                 optional_integer_property("metric_limit", "Maximum metric descriptors to inspect."),
-                optional_string_property("bin", "Metric aggregation bucket such as 30s."),
             ]),
         },
         ToolDef {
@@ -433,13 +430,13 @@ fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "metrics",
-            description: "Summarize recent metric identities and latest datapoints.",
+            description: "Summarize recent metrics per attribute set (series): latest value, point count, and values bucketed over time.",
             input_schema: json_schema_object(&[
                 optional_string_property("target", "Override the default Sequins target."),
                 optional_string_property("window", "Sliding window such as 15m."),
                 optional_string_property("service", "Optional service name filter."),
                 optional_integer_property("limit", "Maximum metric descriptors to inspect."),
-                optional_string_property("bin", "Metric aggregation bucket such as 30s."),
+                optional_string_property("bin", "Bucket width for per-series values, such as 30s."),
             ]),
         },
         ToolDef {

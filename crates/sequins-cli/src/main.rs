@@ -97,7 +97,7 @@ enum Command {
         #[arg(long, default_value_t = 100)]
         limit: usize,
 
-        /// Time bucket used when summarizing metric datapoints
+        /// Bucket width for per-series values (e.g. 30s, 1m)
         #[arg(long, default_value = "30s")]
         bin: String,
     },
@@ -127,10 +127,6 @@ enum Command {
         /// Maximum number of metric descriptors to inspect
         #[arg(long, default_value_t = 50)]
         metric_limit: usize,
-
-        /// Time bucket used when summarizing metric datapoints
-        #[arg(long, default_value = "30s")]
-        bin: String,
     },
 
     /// Execute a SeQL query
@@ -335,7 +331,6 @@ async fn main() -> Result<()> {
             trace_limit,
             log_limit,
             metric_limit,
-            bin,
         } => {
             agent::execute_overview(agent::OverviewArgs {
                 target,
@@ -344,7 +339,6 @@ async fn main() -> Result<()> {
                 trace_limit,
                 log_limit,
                 metric_limit,
-                bin,
             })
             .await
         }

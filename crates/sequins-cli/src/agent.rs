@@ -44,7 +44,6 @@ pub struct OverviewArgs {
     pub trace_limit: usize,
     pub log_limit: usize,
     pub metric_limit: usize,
-    pub bin: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,6 +96,9 @@ pub struct LogSummary {
     attributes: BTreeMap<String, Value>,
 }
 
+/// Series reported per metric; the most recently updated are kept.
+const MAX_SERIES_PER_METRIC: usize = 20;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MetricSummary {
     metric_id: String,
@@ -105,8 +107,31 @@ pub struct MetricSummary {
     unit: String,
     metric_type: String,
     service_name: String,
-    latest_value: Option<f64>,
-    latest_time_unix_nano: Option<String>,
+    point_count: usize,
+    /// Distinct attribute sets seen in the window, before truncation.
+    series_count: usize,
+    series_truncated: bool,
+    series: Vec<MetricSeries>,
+}
+
+/// One attribute set (label combination) of a metric.
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricSeries {
+    attributes: BTreeMap<String, Value>,
+    latest_value: f64,
+    latest_time_unix_nano: String,
+    point_count: usize,
+    /// Oldest first; only buckets containing points. Omitted when the caller
+    /// did not ask for bucketing (overview).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buckets: Option<Vec<MetricBucket>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricBucket {
+    start_time_unix_nano: String,
+    /// Last value observed in the bucket.
+    value: f64,
     point_count: usize,
 }
 
@@ -205,7 +230,7 @@ pub async fn render_metrics(args: MetricsArgs) -> Result<AgentResponse<Vec<Metri
         &args.window,
         args.service.as_deref(),
         args.limit,
-        &args.bin,
+        Some(&args.bin),
     )
     .await?;
     Ok(AgentResponse {
@@ -244,7 +269,7 @@ pub async fn render_overview(args: OverviewArgs) -> Result<AgentResponse<Value>>
         &args.window,
         args.service.as_deref(),
         args.metric_limit,
-        &args.bin,
+        None,
     )
     .await?;
 
@@ -288,9 +313,8 @@ pub async fn render_overview(args: OverviewArgs) -> Result<AgentResponse<Value>>
             "trace_limit": args.trace_limit,
             "log_limit": args.log_limit,
             "metric_limit": args.metric_limit,
-            "bin": args.bin,
         }),
-        time_range: json!({ "window": args.window, "bin": args.bin }),
+        time_range: json!({ "window": args.window }),
         results,
         warnings,
         stats: json!({
@@ -551,13 +575,15 @@ fn build_log_summaries(rows: &[Map<String, Value>]) -> Vec<LogSummary> {
         .collect()
 }
 
+/// `bin` buckets each series' points; `None` reports series without buckets.
 async fn load_metric_summaries(
     target: &str,
     window: &str,
     service: Option<&str>,
     limit: usize,
-    bin: &str,
+    bin: Option<&str>,
 ) -> Result<SummaryBundle<Vec<MetricSummary>>> {
+    let bin_ns = bin.map(parse_bin_nanos).transpose()?;
     let catalog_query = metrics_catalog_query(window, service, limit);
     let catalog_snapshot = execute_snapshot_query(&catalog_query, target).await?;
     let metric_rows = dedupe_metric_rows(&catalog_snapshot.primary.rows, limit);
@@ -595,7 +621,7 @@ async fn load_metric_summaries(
             "datapoints": datapoints_query,
             "bin": bin,
         }),
-        results: build_metric_summaries(&metric_rows, &datapoints_snapshot.primary.rows),
+        results: build_metric_summaries(&metric_rows, &datapoints_snapshot.primary.rows, bin_ns),
         warnings,
         stats: json!({
             "catalog": catalog_snapshot.stats,
@@ -622,11 +648,88 @@ fn dedupe_metric_rows(rows: &[Map<String, Value>], limit: usize) -> Vec<Map<Stri
     deduped
 }
 
+/// Parse a SeQL duration (`30s`, `5m`, …) into nanoseconds.
+fn parse_bin_nanos(bin: &str) -> Result<i64> {
+    let duration: sequins_traits::Duration = serde_json::from_value(Value::String(bin.to_string()))
+        .map_err(|e| anyhow::anyhow!("Invalid bin '{bin}': {e}"))?;
+    let nanos = duration.as_nanos();
+    if nanos <= 0 {
+        anyhow::bail!("Invalid bin '{bin}': must be greater than zero");
+    }
+    Ok(nanos)
+}
+
+/// A datapoint's attribute set, from the JSON `attributes` column.
+fn datapoint_attributes(row: &Map<String, Value>) -> BTreeMap<String, Value> {
+    let parsed = match row.get("attributes") {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
+        Some(value @ Value::Object(_)) => Some(value.clone()),
+        _ => None,
+    };
+    match parsed {
+        Some(Value::Object(map)) => map.into_iter().collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
+#[derive(Default)]
+struct SeriesAccumulator {
+    attributes: BTreeMap<String, Value>,
+    latest: Option<(i64, f64)>,
+    point_count: usize,
+    /// bucket start → (timestamp of last point, its value, point count)
+    buckets: BTreeMap<i64, (i64, f64, usize)>,
+}
+
+impl SeriesAccumulator {
+    fn add(&mut self, timestamp: i64, value: f64, bin_ns: Option<i64>) {
+        self.point_count += 1;
+        let newer = match self.latest {
+            Some((latest, _)) => timestamp >= latest,
+            None => true,
+        };
+        if newer {
+            self.latest = Some((timestamp, value));
+        }
+        if let Some(bin_ns) = bin_ns {
+            let start = timestamp - timestamp.rem_euclid(bin_ns);
+            let bucket = self.buckets.entry(start).or_insert((timestamp, value, 0));
+            bucket.2 += 1;
+            if timestamp >= bucket.0 {
+                bucket.0 = timestamp;
+                bucket.1 = value;
+            }
+        }
+    }
+
+    fn finish(self, bucketed: bool) -> MetricSeries {
+        let (latest_time, latest_value) = self.latest.unwrap_or((0, 0.0));
+        MetricSeries {
+            attributes: self.attributes,
+            latest_value,
+            latest_time_unix_nano: latest_time.to_string(),
+            point_count: self.point_count,
+            buckets: bucketed.then(|| {
+                self.buckets
+                    .into_iter()
+                    .map(|(start, (_, value, point_count))| MetricBucket {
+                        start_time_unix_nano: start.to_string(),
+                        value,
+                        point_count,
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
 fn build_metric_summaries(
     metric_rows: &[Map<String, Value>],
     datapoint_rows: &[Map<String, Value>],
+    bin_ns: Option<i64>,
 ) -> Vec<MetricSummary> {
-    let mut latest_by_metric: HashMap<String, (i64, f64, usize)> = HashMap::new();
+    // metric_id → canonical attribute key → series
+    let mut series_by_metric: HashMap<String, BTreeMap<String, SeriesAccumulator>> = HashMap::new();
 
     for row in datapoint_rows {
         let metric_id = string_field(row, "metric_id").unwrap_or_default();
@@ -635,21 +738,40 @@ fn build_metric_summaries(
         }
         let timestamp = i64_field(row, "time_unix_nano").unwrap_or(0);
         let value = f64_field(row, "value").unwrap_or(0.0);
+        let attributes = datapoint_attributes(row);
+        // BTreeMap serializes with sorted keys, so equal sets share a key.
+        let key = serde_json::to_string(&attributes).unwrap_or_default();
 
-        let entry = latest_by_metric
+        series_by_metric
             .entry(metric_id)
-            .or_insert((timestamp, value, 0));
-        entry.2 += 1;
-        if timestamp >= entry.0 {
-            *entry = (timestamp, value, entry.2);
-        }
+            .or_default()
+            .entry(key)
+            .or_insert_with(|| SeriesAccumulator {
+                attributes,
+                ..Default::default()
+            })
+            .add(timestamp, value, bin_ns);
     }
 
     metric_rows
         .iter()
         .map(|row| {
             let metric_id = string_field(row, "metric_id").unwrap_or_default();
-            let latest = latest_by_metric.get(&metric_id).copied();
+            let series_map = series_by_metric.remove(&metric_id).unwrap_or_default();
+            let series_count = series_map.len();
+            let point_count = series_map.values().map(|s| s.point_count).sum();
+
+            // Keep the most recently updated series, then list them in stable
+            // attribute order.
+            let mut series: Vec<(String, SeriesAccumulator)> = series_map.into_iter().collect();
+            series.sort_by(|(a_key, a), (b_key, b)| {
+                let a_time = a.latest.map(|(t, _)| t);
+                let b_time = b.latest.map(|(t, _)| t);
+                b_time.cmp(&a_time).then_with(|| a_key.cmp(b_key))
+            });
+            series.truncate(MAX_SERIES_PER_METRIC);
+            series.sort_by(|(a_key, _), (b_key, _)| a_key.cmp(b_key));
+
             MetricSummary {
                 metric_id,
                 name: string_field(row, "name").unwrap_or_default(),
@@ -657,9 +779,13 @@ fn build_metric_summaries(
                 unit: string_field(row, "unit").unwrap_or_default(),
                 metric_type: string_field(row, "metric_type").unwrap_or_default(),
                 service_name: string_field(row, "service_name").unwrap_or_default(),
-                latest_value: latest.map(|(_, value, _)| value),
-                latest_time_unix_nano: latest.map(|(timestamp, _, _)| timestamp.to_string()),
-                point_count: latest.map(|(_, _, count)| count).unwrap_or(0),
+                point_count,
+                series_count,
+                series_truncated: series_count > MAX_SERIES_PER_METRIC,
+                series: series
+                    .into_iter()
+                    .map(|(_, series)| series.finish(bin_ns.is_some()))
+                    .collect(),
             }
         })
         .collect()
@@ -1065,34 +1191,111 @@ mod tests {
         assert_eq!(traces[0].root_service, "demo-loadbalancer");
     }
 
-    #[test]
-    fn builds_metric_summaries_with_latest_point() {
-        let metric_rows = vec![row(&[
-            ("metric_id", Value::String("metric-a".to_string())),
-            ("name", Value::String("http.requests".to_string())),
-            ("description", Value::String("requests".to_string())),
+    fn metric_row(metric_id: &str) -> Map<String, Value> {
+        row(&[
+            ("metric_id", Value::String(metric_id.to_string())),
+            ("name", Value::String("orders_total".to_string())),
+            ("description", Value::String("orders".to_string())),
             ("unit", Value::String("1".to_string())),
             ("metric_type", Value::String("counter".to_string())),
             ("service_name", Value::String("api".to_string())),
-        ])];
-        let datapoint_rows = vec![
-            row(&[
-                ("time_unix_nano", Value::Number(100.into())),
-                ("metric_id", Value::String("metric-a".to_string())),
-                ("value", json!(3.5)),
-            ]),
-            row(&[
-                ("time_unix_nano", Value::Number(200.into())),
-                ("metric_id", Value::String("metric-a".to_string())),
-                ("value", json!(4.0)),
-            ]),
+        ])
+    }
+
+    fn point(metric_id: &str, time: i64, value: f64, attributes: &str) -> Map<String, Value> {
+        row(&[
+            ("time_unix_nano", Value::Number(time.into())),
+            ("metric_id", Value::String(metric_id.to_string())),
+            ("value", json!(value)),
+            ("attributes", Value::String(attributes.to_string())),
+        ])
+    }
+
+    #[test]
+    fn metric_summaries_report_each_attribute_set() {
+        let points = vec![
+            point("m", 100, 1.0, r#"{"status":"ok"}"#),
+            point("m", 200, 2.0, r#"{"status":"ok"}"#),
+            point("m", 150, 1.0, r#"{"status":"failed"}"#),
         ];
 
-        let metrics = build_metric_summaries(&metric_rows, &datapoint_rows);
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, None);
         assert_eq!(metrics.len(), 1);
-        assert_eq!(metrics[0].latest_time_unix_nano, Some("200".to_string()));
-        assert_eq!(metrics[0].latest_value, Some(4.0));
-        assert_eq!(metrics[0].point_count, 2);
+        let metric = &metrics[0];
+        assert_eq!(metric.point_count, 3);
+        assert_eq!(metric.series_count, 2);
+        assert!(!metric.series_truncated);
+
+        // Stable attribute order: "failed" sorts before "ok".
+        let failed = &metric.series[0];
+        assert_eq!(failed.attributes["status"], "failed");
+        assert_eq!(failed.latest_value, 1.0);
+        assert_eq!(failed.point_count, 1);
+        let ok = &metric.series[1];
+        assert_eq!(ok.attributes["status"], "ok");
+        assert_eq!(ok.latest_value, 2.0);
+        assert_eq!(ok.latest_time_unix_nano, "200");
+        assert_eq!(ok.point_count, 2);
+        assert!(ok.buckets.is_none(), "no buckets without a bin");
+    }
+
+    #[test]
+    fn attribute_key_order_does_not_split_series() {
+        let points = vec![
+            point("m", 100, 1.0, r#"{"a":"1","b":"2"}"#),
+            point("m", 200, 2.0, r#"{"b":"2","a":"1"}"#),
+        ];
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, None);
+        assert_eq!(metrics[0].series_count, 1);
+        assert_eq!(metrics[0].series[0].point_count, 2);
+    }
+
+    #[test]
+    fn metric_series_are_bucketed_by_bin() {
+        let points = vec![
+            point("m", 5, 1.0, "{}"),
+            point("m", 25, 3.0, "{}"),
+            point("m", 15, 2.0, "{}"),
+            point("m", 45, 4.0, "{}"),
+        ];
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, Some(30));
+        let buckets = metrics[0].series[0].buckets.as_ref().expect("buckets");
+        let summary: Vec<_> = buckets
+            .iter()
+            .map(|b| (b.start_time_unix_nano.as_str(), b.value, b.point_count))
+            .collect();
+        // Last value per bucket, oldest bucket first.
+        assert_eq!(summary, vec![("0", 3.0, 3), ("30", 4.0, 1)]);
+        assert!(metrics[0].series[0].attributes.is_empty());
+    }
+
+    #[test]
+    fn metric_series_are_capped_to_most_recent() {
+        let points: Vec<_> = (0..(MAX_SERIES_PER_METRIC as i64 + 5))
+            .map(|i| point("m", i, i as f64, &format!(r#"{{"id":"{i:03}"}}"#)))
+            .collect();
+        let metrics = build_metric_summaries(&[metric_row("m")], &points, None);
+        let metric = &metrics[0];
+        assert_eq!(metric.series_count, MAX_SERIES_PER_METRIC + 5);
+        assert!(metric.series_truncated);
+        assert_eq!(metric.series.len(), MAX_SERIES_PER_METRIC);
+        // The five oldest series (ids 000-004) are the ones dropped.
+        assert_eq!(metric.series[0].attributes["id"], "005");
+    }
+
+    #[test]
+    fn metric_without_points_has_no_series() {
+        let metrics = build_metric_summaries(&[metric_row("m")], &[], Some(30));
+        assert_eq!(metrics[0].series_count, 0);
+        assert!(metrics[0].series.is_empty());
+    }
+
+    #[test]
+    fn parses_bin_durations() {
+        assert_eq!(parse_bin_nanos("30s").unwrap(), 30_000_000_000);
+        assert_eq!(parse_bin_nanos("1m").unwrap(), 60_000_000_000);
+        assert!(parse_bin_nanos("soon").is_err());
+        assert!(parse_bin_nanos("0s").is_err());
     }
 
     #[test]
@@ -1174,15 +1377,15 @@ mod tests {
             );
         }
 
-        if let Some(metric) = metrics
+        if let Some(series) = metrics
             .results
             .iter()
-            .find(|metric| metric.latest_time_unix_nano.is_some())
+            .flat_map(|metric| metric.series.iter())
+            .next()
         {
             assert_ne!(
-                metric.latest_time_unix_nano.as_deref(),
-                Some("0"),
-                "metric summaries should carry a real latest datapoint timestamp"
+                series.latest_time_unix_nano, "0",
+                "metric series should carry a real latest datapoint timestamp"
             );
         }
     }
